@@ -187,14 +187,14 @@ def test_stage_gate_enforces_anti_whack_a_mole_rules():
     assert res_stacked["verdict"] == "FAIL"
     assert any("No-stacking violated" in msg for msg in res_stacked["failures"])
 
-    # Case 3: Dual-model crutch (8B up, 30B drops > 1%) -> WARN (CRUTCH_WARNING)
+    # Case 3: Dual-model crutch (8B up, 30B drops > 1%) -> FAIL + CRUTCH_WARNING
     crutch = {
         **good,
         "e2e_8b": {"ood_cmedqa": 0.68, "ood_musique": 0.56},
         "e2e_30b": {"ood_cmedqa": 0.72, "ood_musique": 0.62},
     }
     res_crutch = stage_gate.check_gate(baseline, crutch, stage=1)
-    assert res_crutch["verdict"] == "WARN"
+    assert res_crutch["verdict"] == "FAIL"
     assert any("CRUTCH_WARNING" in msg for msg in res_crutch["warnings"])
 
     # Case 4: Silent OOD checksum tampering -> FAIL
@@ -202,6 +202,26 @@ def test_stage_gate_enforces_anti_whack_a_mole_rules():
     res_tampered = stage_gate.check_gate(baseline, tampered, stage=1)
     assert res_tampered["verdict"] == "FAIL"
     assert any("checksum drift" in msg for msg in res_tampered["failures"])
+
+    # Case 5: Micro-averaged global E2E metrics + citation_valid floor
+    micro_base = {
+        **baseline,
+        "e2e_8b": {"answer_f1": 0.36, "refusal_f1": 0.32, "citation_valid_rate": 0.99, "false_refusal_rate": 0.10},
+        "e2e_30b": {"answer_f1": 0.28, "refusal_f1": 0.35, "citation_valid_rate": 0.99, "false_refusal_rate": 0.16},
+    }
+    micro_good = {
+        **good,
+        "e2e_8b": {"answer_f1": 0.36, "refusal_f1": 0.322, "citation_valid_rate": 0.97, "false_refusal_rate": 0.09},
+        "e2e_30b": {"answer_f1": 0.295, "refusal_f1": 0.348, "citation_valid_rate": 1.0, "false_refusal_rate": 0.12},
+    }
+    assert stage_gate.check_gate(micro_base, micro_good, stage=1)["verdict"] == "PASS"
+    micro_bad_cite = {
+        **micro_good,
+        "e2e_8b": {"answer_f1": 0.38, "refusal_f1": 0.34, "citation_valid_rate": 0.92, "false_refusal_rate": 0.08},
+    }
+    res_bad_cite = stage_gate.check_gate(micro_base, micro_bad_cite, stage=1)
+    assert res_bad_cite["verdict"] == "FAIL"
+    assert any("citation_valid_rate" in msg for msg in res_bad_cite["failures"])
 
 
 def test_stage_gate_audit_complexity_runs_on_real_repo():

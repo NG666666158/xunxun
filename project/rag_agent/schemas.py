@@ -32,3 +32,10 @@ class SearchRewrite(BaseModel):
 class FaithfulnessCheck(BaseModel):
     grounded: bool
     unsupported_claims: list[str] = Field(default_factory=list)
+
+
+class StructuredVerdict(BaseModel):
+    """Structured verdict for yes/no or either-or questions (replaces regex verdict parsing)."""
+
+    status: Literal["yes", "no", "choice", "insufficient", "already_stated"] = "already_stated"
+    chosen: str = Field(default="", max_length=80)

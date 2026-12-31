@@ -41,6 +41,7 @@ from .answering import (
     cited_claims,
     classify_question,
     evidence_for,
+    expand_short_citations,
     literally_supported,
     profile_for,
     retrieval_limits,
@@ -68,7 +69,7 @@ from .prompts import (
     answer_prompt,
     fact_check_prompt,
 )
-from .schemas import FaithfulnessCheck, QueryPlan, SearchRewrite
+from .schemas import FaithfulnessCheck, QueryPlan, SearchRewrite, StructuredVerdict
 
 logger = logging.getLogger(__name__)
 
@@ -702,25 +703,12 @@ class AgentNodes(DocumentNodes):
         question = state["question"]
         whole_file = state.get("intent") == "summarize_file"
         verdicts = str(getattr(settings, "conclusion_line", "off") or "off")
-        multi_steps = not whole_file and (verdicts != "off" or any(
-            getattr(settings, name, False) for name in ("part_answer", "citation_repair")
-        ))
-        shape = multidoc.question_shape(question) if multi_steps else ""
-        steps: dict[str, Any] = {"shape": shape} if shape else {}
+        steps: dict[str, Any] = {}
         if any(document.get("date") for document in state.get("context_docs") or []):
             steps["dated"] = sum(bool(document.get("date")) for document in state.get("context_docs") or [])
-        if getattr(settings, "part_answer", False) and not whole_file:
-            parts = multidoc.part_mode(question, shape)
-            if parts:
-                # The evidence grouped per part, in the same single call (candidate 1).
-                blocks, _ = self._evidence_parts(state)
-                groups = multidoc.group_passages(parts, [block["text"] for block in self._evidence_blocks(state)])
-                evidence = multidoc.grouped_evidence(groups, blocks)
-                guidance = multidoc.PART_GUIDANCE_YESNO if shape == "yesno" else multidoc.PART_GUIDANCE
-                steps["parts"] = len(parts)
-        conclusion = verdicts != "off" and shape in ("yesno", "choice")
-        if conclusion and verdicts == "prompt":
-            guidance += multidoc.conclusion_rule(question, shape)
+        wants_verdict = not whole_file and verdicts != "off" and multidoc.needs_verdict(question)
+        if wants_verdict and verdicts == "prompt":
+            guidance += "\n" + multidoc.CONCLUSION_GUIDANCE
         # The citation rule is restated last: with the length guidance alone, small models
         # often dropped the citations of shorter answers.
         prompt = (
@@ -753,36 +741,15 @@ class AgentNodes(DocumentNodes):
             return {"answer": "", "evidence": evidence, "citations": citations, "model_error": describe_model_error(exc), "error_kind": error_kind(exc),
                     "answer_steps": steps}
         answer = str(response.content).strip()
-        if profile.name == "survey" and getattr(settings, "survey_answer_repair", False):
-            # One line per file, eight files: a mistyped file name in one citation would fail the
-            # whole answer at the fact check. It cites the evidence file it is closest to.
-            answer, renamed = survey_answer.repair_names(answer, self._evidence_blocks(state))
-            if renamed:
-                steps["renamed"] = renamed
-        if profile.name == "survey" and getattr(settings, "survey_missing_files", False):
-            # A kept guide about the question's topic whose sentence answers it, that the answer
-            # left out (Qwen3-8B often stops after three or four files): one line copied from that
-            # sentence, with its citation, by the code. The fact check below checks it too.
-            from retrieval.survey import answers_in, rule_name, survey_question, survey_topics
-
-            found = survey_question(question, True)
-            topics = survey_topics(question)
-            answer, added = survey_answer.missing_lines(
-                answer, self._evidence_blocks(state), found.ask if found else "", answers_in,
-                lambda source: rule_name(source) and survey_answer.about_topic(source, topics))
-            if added:
-                steps["added_files"] = len(added)
-        if getattr(settings, "citation_repair", False) and not whole_file:
-            # A statement citing a passage without its numbers or names cites the one that has
-            # them (candidate 4; no model call). The fact check then compares the right passages.
-            answer, repaired = multidoc.repair_citations(answer, self._evidence_blocks(state), question)
-            if repaired:
-                steps["repaired"] = repaired
-        # The checks below read the model's own answer, not the conclusion line added to it
-        # (each was measured that way: evaluation/rejection_v1, generation_v1).
+        evidence_blocks = self._evidence_blocks(state)
+        # Stage 1 citation protocol: deterministically expand "[1]", "[1, 2]" -> "[来源：...｜位置：...]".
+        answer, expanded = expand_short_citations(answer, evidence_blocks)
+        if expanded:
+            steps["short_citations"] = expanded
+        # The checks below read the model's own answer, not the conclusion line added to it.
         body = answer
-        if conclusion:
-            answer, steps["conclusion"] = self._with_conclusion(question, answer, shape, verdicts == "check")
+        if wants_verdict and verdicts == "check" and multidoc.needs_verdict(question, answer):
+            answer, steps["conclusion"] = self._with_conclusion(question, answer)
         lines: list[str] = []
         anchors: list[str] = []
         conflicts: list[str] = []
@@ -831,33 +798,32 @@ class AgentNodes(DocumentNodes):
                 "anchor_notes": anchors, "conflict_notes": conflicts, "rejection_notes": rejection,
                 "answer_steps": steps}
 
-    # The verdict call reads only the question and the answer: a few hundred tokens in, one word out.
-    verdict_max_tokens = 10
+    # Structured verdict call: compact JSON output, never streamed.
+    verdict_max_tokens = 80
 
-    def _with_conclusion(self, question: str, answer: str, shape: str, check_only: bool = False) -> tuple[str, str]:
-        """The answer opening with its normalised conclusion line (candidate 3): the model's own
-        line, or one taken from its first sentence; an answer that gives no verdict at all costs
-        one short call that reads the answer and names it (是 / 否 / 资料不足). ``check_only``: an
-        answer that already gives its verdict in its own words is left as it is."""
-        if check_only and multidoc.gives_verdict(question, answer, shape):
-            return answer, "had"
-        result = multidoc.check_conclusion(question, answer, shape)
-        if result.status != "missing" or (shape == "choice" and len(multidoc.choice_options(question)) != 2):
-            return result.answer, result.status
+    def _with_conclusion(self, question: str, answer: str) -> tuple[str, str]:
+        """Request a compact ``StructuredVerdict`` when ``conclusion_line == 'check'``."""
         try:
-            # Not streamed: the draft shows the answer itself, the final answer has the line.
             llm = self.llm.with_config(tags=["nostream"]) if hasattr(self.llm, "with_config") else self.llm
-            reply = self._call_llm(
-                [SystemMessage(content=multidoc.VERDICT_PROMPT),
-                 HumanMessage(content=multidoc.verdict_request(question, answer, shape))],
-                max_tokens=self.verdict_max_tokens, llm=llm,
-                patience=float(getattr(self.settings, "fact_check_patience_seconds", 0.0) or 0.0),
-            )
-        except MODEL_SERVICE_ERRORS as exc:
-            logger.warning("Verdict call failed, the answer keeps its own wording: %r", exc)
+            saved = self.llm
+            self.llm = llm
+            try:
+                verdict = self._invoke_structured(
+                    StructuredVerdict,
+                    [
+                        SystemMessage(content=multidoc.VERDICT_SYSTEM_PROMPT),
+                        HumanMessage(content=multidoc.verdict_prompt_input(question, answer)),
+                    ],
+                    compact=True,
+                    max_tokens=self.verdict_max_tokens,
+                    patience=float(getattr(self.settings, "fact_check_patience_seconds", 0.0) or 0.0),
+                )
+            finally:
+                self.llm = saved
+        except (ValueError, *MODEL_SERVICE_ERRORS) as exc:
+            logger.warning("Structured verdict call failed, keeping answer as written: %r", exc)
             return answer, "missing"
-        asked = multidoc.with_verdict(question, answer, str(reply.content), shape)
-        return asked.answer, asked.status
+        return multidoc.apply_verdict(answer, verdict)
 
     @staticmethod
     def _with_term_notes(answer: str, notes, blocks: list[dict[str, str]]) -> tuple[str, list[str]]:

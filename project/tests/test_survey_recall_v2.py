@@ -248,24 +248,7 @@ def test_a_second_survey_search_uses_the_question_as_asked():
 
 
 # ---------------------------------------------------------------- one bad line costs that line (survey_answer_repair)
-from rag_agent.survey_answer import closest_source, drop_lines, repair_names  # noqa: E402
-
-BLOCKS = [{"source": "1-未来产业方向创新任务申报指南.pdf", "locator": "page:2", "text": "……"},
-          {"source": "2026年澜州青年创新项目申请指南.docx", "locator": "", "text": "……"},
-          {"source": "青屿市科技创新专项项目管理办法（2025年修订）.docx", "locator": "", "text": "……"}]
-
-
-def test_a_mistyped_file_name_cites_the_closest_evidence_file():
-    answer = ("1. 联合体至少有1家用户企业 [来源：1-未来产业方向创新产业任务申报指南.pdf｜位置：page:2]。\n"
-              "2. 单个项目不超过6万元 [来源：2026年澜州青年创新项目申请指南.docx]。\n"
-              "3. 重点项目80万元 [来源：青屿市科技创新专项项目管理办法.docx]。")
-    fixed, changed = repair_names(answer, BLOCKS)
-    assert changed == 1
-    assert "[来源：1-未来产业方向创新任务申报指南.pdf｜位置：page:2]" in fixed
-    assert "青屿市科技创新专项项目管理办法.docx]" in fixed  # shortened: already resolves, left alone
-    assert closest_source("周报.txt", [b["source"] for b in BLOCKS]) is None
-    # Two files as close: no guess.
-    assert closest_source("A项目指南.docx", ["A项目指南一.docx", "A项目指南二.docx"]) is None
+from rag_agent.survey_answer import drop_lines  # noqa: E402
 
 
 def test_unconfirmed_lines_are_dropped_and_the_rest_numbered_again():

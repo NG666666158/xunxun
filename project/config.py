@@ -288,10 +288,6 @@ class Settings(BaseSettings):
     #   programmes), not pointing at one place, person, title, code, file or record
     #   ("哪些企业能申请创新补贴", "创新项目补贴有多少", "有什么补贴可以申请").
     survey_wide: bool = True
-    # * survey_missing_files: a kept guide whose name carries the question's topic word and whose
-    #   excerpt answers it, but which the survey answer does not cite, gets one line copied from
-    #   that excerpt with its citation (rag_agent/survey_answer.missing_lines), before the fact check.
-    survey_missing_files: bool = True
     # * survey_topic_related: a survey topic also brings the programme words under it that do not
     #   use its word (survey.RELATED_TOPICS: 创新 -> 技术攻关, 技术改造 -> 绿色制造 …), each searched
     #   and scored as one more topic.
@@ -366,24 +362,12 @@ class Settings(BaseSettings):
     # line alone ("资料里没有找到…，所以没有作答") instead of an answer below it.
     rejection_refusal: bool = False
 
-    # ---- Answers drawing on several documents (rag_agent/multidoc_answer.py;
-    # evaluation/multidoc_answer_v1/REPORT.md); each on or off on its own. Defaults are the
-    # report's recommendation: check + citation repair + dates, 23 better / 0 worse over 260
-    # end-to-end questions (MultiHop temporal 10 -> 30 / 50, comparison 27 -> 30 / 50).
-    # A question asking several things (or a yes / no question of several parts) gets its
-    # evidence grouped per part in the one answer call and is answered part by part. Off: with
-    # the other three it cost MultiHop 30 -> 27 on both types.
-    part_answer: bool = False
+    # ---- Answers drawing on several documents (rag_agent/multidoc_answer.py; Stage 1 simplified).
     # A question about time ("before / after", "10月12日的报道") sees each passage's file date.
     dated_evidence: bool = True
-    # Yes / no and either-or questions get a verdict: "prompt" asks the answer to open with one
-    # conclusion line ("结论：是"), checked and normalised by the code; "check" leaves the prompt as
-    # it is and only reads the answer's own verdict. Either way an answer that gives none costs one
-    # short model call that names it, and the answer opens with that line. "prompt" changed
-    # answers that were right (comparison 8 better / 10 worse); "check" did not.
-    conclusion_line: Literal["off", "prompt", "check"] = "check"
-    # A cited statement whose passage lacks its numbers or names cites the passage that has them.
-    citation_repair: bool = True
+    # Yes / no and either-or questions: "off" (default, lets the answer speak naturally without
+    # extra prompt bias), "prompt" adds a conclusion cue in-place, "check" runs StructuredVerdict.
+    conclusion_line: Literal["off", "prompt", "check"] = "off"
 
     # ---- Finding files by document type ("找一下我的简历": the word 简历 is in neither the file
     # name nor its text). Measured in evaluation/doc_cards_v1/REPORT.md; each is its own switch.

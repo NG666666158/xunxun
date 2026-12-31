@@ -122,13 +122,25 @@
     "ood_scifact": 0.7065
   },
   "e2e_8b": {
+    "answer_f1": 0.3628,
+    "refusal_f1": 0.3182,
+    "citation_valid_rate": 0.9896,
+    "false_refusal_rate": 0.1028
+  },
+  "e2e_30b": {
+    "answer_f1": 0.2756,
+    "refusal_f1": 0.3505,
+    "citation_valid_rate": 0.9889,
+    "false_refusal_rate": 0.1589
+  },
+  "e2e_8b_by_dataset": {
     "ood_cmedqa": 0.4444,
     "ood_ecom": 0.6667,
     "ood_musique": 0.3176,
     "ood_ragbench": 0.4027,
     "ood_scifact": 0.125
   },
-  "e2e_30b": {
+  "e2e_30b_by_dataset": {
     "ood_cmedqa": 0.4667,
     "ood_ecom": 0.6087,
     "ood_musique": 0.3394,

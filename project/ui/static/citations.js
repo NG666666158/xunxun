@@ -9,7 +9,9 @@
   const MARKER = /[\[【]\s*来源\s*[:：]\s*([^\]】]+?)\s*(?:[｜|，,;；]\s*位置\s*[:：]\s*([^\]】]+?)\s*)?[\]】]/g;
   const SEPARATOR = /\s*[｜|，,;；]\s*/;
   // A marker still being typed at the end of a streaming draft.
-  const OPEN_TAIL = /[\[【]\s*来源[^\]】]*$/;
+  const OPEN_TAIL = /[\[【]\s*(?:来源[^\]】]*|(?:(?:证据|E)\s*)?\d[\d\s,，、;；]*)$/;
+  // Short numeric ID markers emitted during streaming drafts before deterministic expansion.
+  const SHORT_MARKER = /[\[【]\s*(?:(?:证据|E)\s*)?\d+(?:\s*[,，、;；]\s*(?:(?:证据|E)\s*)?\d+)*\s*[\]】](?!\s*\()/g;
 
   const loose = (text) => String(text ?? "").replace(/\s+/g, "").toLowerCase();
 
@@ -72,7 +74,7 @@
 
   /** A streaming draft without its markers, complete or still being typed. */
   function strip(answer) {
-    return String(answer ?? "").replace(MARKER, "").replace(OPEN_TAIL, "");
+    return String(answer ?? "").replace(MARKER, "").replace(SHORT_MARKER, "").replace(OPEN_TAIL, "");
   }
 
   root.Citations = { MARKER, parse, match, link, strip };

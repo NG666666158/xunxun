@@ -91,6 +91,8 @@ test("drafts hide complete markers in every form and one still being typed", () 
   assert.equal(strip("质保期为 3 年 [来源：结构化数据库]。"), "质保期为 3 年 。");
   assert.equal(strip("按季度结算[来源：杭州三方"), "按季度结算");
   assert.equal(strip("按季度结算【来源"), "按季度结算");
+  assert.equal(strip("按季度结算[1][2, 3]。"), "按季度结算。");
+  assert.equal(strip("按季度结算[1, "), "按季度结算");
   assert.equal(strip("没有引用的草稿"), "没有引用的草稿");
 });
 

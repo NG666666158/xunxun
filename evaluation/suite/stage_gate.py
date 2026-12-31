@@ -140,12 +140,14 @@ def build_snapshot(
     ood_retrieval: dict[str, float] | None = None,
     e2e_8b: dict[str, float] | None = None,
     e2e_30b: dict[str, float] | None = None,
+    e2e_8b_by_dataset: dict[str, float] | None = None,
+    e2e_30b_by_dataset: dict[str, float] | None = None,
     repo_root: Path | None = None,
     work_root: Path | None = None,
 ) -> dict[str, Any]:
     root = repo_root or ROOT
     wroot = work_root or WORK
-    return {
+    snap: dict[str, Any] = {
         "stage": stage,
         "recorded_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "git": common.git_state() if repo_root is None else {},
@@ -156,11 +158,52 @@ def build_snapshot(
         "e2e_8b": e2e_8b or {},
         "e2e_30b": e2e_30b or {},
     }
+    if e2e_8b_by_dataset:
+        snap["e2e_8b_by_dataset"] = e2e_8b_by_dataset
+    if e2e_30b_by_dataset:
+        snap["e2e_30b_by_dataset"] = e2e_30b_by_dataset
+    return snap
+
+
+def extract_e2e_metrics(summary: dict[str, Any]) -> tuple[dict[str, float], dict[str, float]]:
+    """Extract micro-averaged global E2E gate metrics and per-dataset diagnostics."""
+    overall = summary.get("overall") or {}
+    micro: dict[str, float] = {}
+    for key in ("answer_f1", "refusal_f1", "citation_valid_rate", "false_refusal_rate"):
+        if overall.get(key) is not None:
+            micro[key] = round(float(overall[key]), 4)
+    by_ds: dict[str, float] = {}
+    for ds, m in (summary.get("by_dataset") or {}).items():
+        score = m.get("answer_f1") if m.get("answer_f1") is not None else m.get("refusal_f1")
+        if score is not None:
+            by_ds[ds] = round(float(score), 4)
+    return micro, by_ds
 
 
 def _mean_score(metrics: dict[str, float]) -> float | None:
     vals = [float(v) for v in metrics.values() if v is not None]
     return sum(vals) / len(vals) if vals else None
+
+
+def _e2e_composite(metrics: dict[str, float]) -> float | None:
+    """Weighted micro-averaged E2E composite (0.45 answer_f1 + 0.45 refusal_f1 + 0.10 citation_valid).
+
+    Falls back to plain mean when given legacy per-dataset metric dicts.
+    """
+    if not metrics:
+        return None
+    if "answer_f1" in metrics or "refusal_f1" in metrics:
+        parts = [
+            (0.45, metrics.get("answer_f1")),
+            (0.45, metrics.get("refusal_f1")),
+            (0.10, metrics.get("citation_valid_rate")),
+        ]
+        weighted = [(w, float(v)) for w, v in parts if v is not None]
+        if not weighted:
+            return None
+        total_w = sum(w for w, _ in weighted)
+        return sum(w * v for w, v in weighted) / total_w
+    return _mean_score(metrics)
 
 
 def check_gate(
@@ -223,9 +266,11 @@ def check_gate(
             if ood_delta < ood_floor_delta:
                 failures.append(f"OOD {layer} regression: aggregate {ood_delta:+.4f} < {ood_floor_delta:+.4f}")
 
-    # 4. Dual-Model Crutch Detector (8B vs 30B on OOD E2E)
-    b8, c8 = _mean_score(baseline.get("e2e_8b") or {}), _mean_score(candidate.get("e2e_8b") or {})
-    b30, c30 = _mean_score(baseline.get("e2e_30b") or {}), _mean_score(candidate.get("e2e_30b") or {})
+    # 4. Dual-Model Crutch Detector (8B vs 30B on OOD E2E micro-averaged composite)
+    b8_dict, c8_dict = baseline.get("e2e_8b") or {}, candidate.get("e2e_8b") or {}
+    b30_dict, c30_dict = baseline.get("e2e_30b") or {}, candidate.get("e2e_30b") or {}
+    b8, c8 = _e2e_composite(b8_dict), _e2e_composite(c8_dict)
+    b30, c30 = _e2e_composite(b30_dict), _e2e_composite(c30_dict)
     if b8 is not None and c8 is not None:
         d8 = c8 - b8
         notes.append(f"OOD E2E 8B delta: {d8:+.4f} ({b8:.4f} -> {c8:.4f})")
@@ -234,10 +279,20 @@ def check_gate(
         if b30 is not None and c30 is not None:
             d30 = c30 - b30
             notes.append(f"OOD E2E 30B delta: {d30:+.4f} ({b30:.4f} -> {c30:.4f})")
+            if d30 < ood_floor_delta:
+                failures.append(f"OOD E2E 30B regression: {d30:+.4f} < {ood_floor_delta:+.4f}")
             if d8 > 0 and d30 < -crutch_drop:
                 warnings.append(
                     f"CRUTCH_WARNING: 8B improved ({d8:+.4f}) while 30B degraded ({d30:+.4f}); "
                     "isolate this change in weak_model_adapter instead of core pipeline"
+                )
+    for label, b_dict, c_dict in (("8B", b8_dict, c8_dict), ("30B", b30_dict, c30_dict)):
+        bc_rate = b_dict.get("citation_valid_rate")
+        cc_rate = c_dict.get("citation_valid_rate")
+        if bc_rate is not None and cc_rate is not None:
+            if float(cc_rate) < 0.95 or (float(cc_rate) - float(bc_rate)) < -0.03:
+                failures.append(
+                    f"OOD E2E {label} citation_valid_rate degraded: {float(bc_rate):.4f} -> {float(cc_rate):.4f}"
                 )
 
     verdict = "FAIL" if failures else ("WARN" if warnings else "PASS")
@@ -278,6 +333,8 @@ def main() -> None:
         known_ret: dict[str, float] = {}
         e2e_8b: dict[str, float] = {}
         e2e_30b: dict[str, float] = {}
+        e2e_8b_ds: dict[str, float] = {}
+        e2e_30b_ds: dict[str, float] = {}
         if args.run:
             for ds in ("ood_cmedqa", "ood_ecom", "ood_ragbench", "ood_musique", "ood_scifact"):
                 p = RESULTS / f"{ds}_{args.run}.json"
@@ -291,19 +348,23 @@ def main() -> None:
                 if p.is_file():
                     data = json.loads(p.read_text(encoding="utf-8"))
                     known_ret[ds] = round(float(data["overall"]["final"]["recall@all"]), 4)
-        for path_str, bucket in ((args.e2e_8b, e2e_8b), (args.e2e_30b, e2e_30b)):
+        for path_str, micro_bucket, ds_bucket in (
+            (args.e2e_8b, e2e_8b, e2e_8b_ds),
+            (args.e2e_30b, e2e_30b, e2e_30b_ds),
+        ):
             if path_str and Path(path_str).is_file():
                 data = json.loads(Path(path_str).read_text(encoding="utf-8"))
-                for ds, m in (data.get("by_dataset") or {}).items():
-                    score = m.get("answer_f1") if m.get("answer_f1") is not None else m.get("refusal_f1")
-                    if score is not None:
-                        bucket[ds] = round(float(score), 4)
+                micro, by_ds = extract_e2e_metrics(data)
+                micro_bucket.update(micro)
+                ds_bucket.update(by_ds)
         snap = build_snapshot(
             args.stage,
             known_retrieval=known_ret,
             ood_retrieval=ood_ret,
             e2e_8b=e2e_8b,
             e2e_30b=e2e_30b,
+            e2e_8b_by_dataset=e2e_8b_ds,
+            e2e_30b_by_dataset=e2e_30b_ds,
         )
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)

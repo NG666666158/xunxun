@@ -172,6 +172,48 @@ def retrieval_limits(name: str | None) -> dict[str, int]:
 CITATION = re.compile(
     r"[\[【]\s*来源\s*[:：]\s*([^\]】]+?)\s*(?:[｜|，,;；]\s*位置\s*[:：]\s*([^\]】]+?)\s*)?[\]】]"
 )
+# Short numeric citation protocol (Stage 1): "[1]", "[1, 2]", "[1、2]", "[证据 1]", "[E1]", "【1】".
+# Negative lookahead avoids markdown links like "[1](https://...)".
+SHORT_CITATION = re.compile(
+    r"[\[【]\s*(?:(?:证据|E)\s*)?(\d+(?:\s*[,，、;；]\s*(?:(?:证据|E)\s*)?\d+)*)\s*[\]】](?!\s*\()"
+)
+
+
+def expand_short_citations(answer: str, blocks: list[dict[str, Any]]) -> tuple[str, int]:
+    """Deterministically expand short numeric evidence IDs (``[1]``, ``[1, 2]``) into
+    canonical ``[来源：source｜位置：locator]`` citations.
+
+    Only 1-based indices within ``1..len(blocks)`` are expanded; out-of-range numbers
+    (such as years ``[2024]``) and existing canonical citations are left untouched.
+    Returns ``(expanded_answer, expanded_marker_count)``.
+    """
+    if not answer or not blocks:
+        return answer, 0
+    total = len(blocks)
+    expanded = 0
+
+    def _replace(match: re.Match) -> str:
+        nonlocal expanded
+        raw_nums = re.findall(r"\d+", match.group(1))
+        indices: list[int] = []
+        for token in raw_nums:
+            idx = int(token)
+            if not (1 <= idx <= total):
+                return match.group(0)
+            if idx not in indices:
+                indices.append(idx)
+        if not indices:
+            return match.group(0)
+        expanded += 1
+        parts = []
+        for idx in indices:
+            block = blocks[idx - 1]
+            source = str(block.get("source") or "unknown").strip()
+            locator = str(block.get("locator") or "未标注位置").strip()
+            parts.append(f"[来源：{source}｜位置：{locator}]")
+        return "".join(parts)
+
+    return SHORT_CITATION.sub(_replace, answer), expanded
 
 
 def _loose(text: str) -> str:
