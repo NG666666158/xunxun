@@ -90,6 +90,7 @@ def select(record: dict, query: str, settings: dict, variant: Variant) -> list[d
         min_keep=min(settings["rerank_min_keep"] if variant.min_keep is None else variant.min_keep, cap),
         max_keep=cap,
         per_document=own_per_document if variant.per_document is None else variant.per_document,
+        doc_decay=float(settings.get("rerank_doc_decay", 1.0)),
     )
     kept = select_hits(ranked, policy)
     if comparison_topic(query) is not None:

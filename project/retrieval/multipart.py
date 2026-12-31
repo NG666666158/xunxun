@@ -151,7 +151,7 @@ class PartsTrace:
     preferred: list[str] = field(default_factory=list)  # a follow-up's previous files
     preferred_used: bool = False  # ... answered it alone (an elliptical follow-up)
     crowded: dict[str, Any] = field(default_factory=dict)  # files in the pool before / after the per-file cap
-    survey: dict[str, Any] = field(default_factory=dict)  # {"ask", "cue", "files"} of a survey question
+    doc_card_hits: int = 0  # candidate chunks enriched via Stage 2/3 semantic doc_cards
     extra_hits: list[SearchHit] = field(default_factory=list, repr=False)  # not serialized
 
     def to_dict(self) -> dict[str, Any]:

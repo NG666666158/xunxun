@@ -241,7 +241,7 @@ def snapshot_pools(name: str, *, work_root: Path | None = None, offline: bool = 
         )
         nodes = AgentNodes(None, retriever, config, parent_store=ParentStoreManager(config))
         for q in items:
-            profile = classify_question(q["query"], config.survey_route, config.survey_wide)
+            profile = classify_question(q["query"])
             limits = retrieval_limits(profile)
             hits = retriever.retrieve(q["query"], mode="hybrid_rerank", **limits)
             docs = [h.to_dict() for h in hits]

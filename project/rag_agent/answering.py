@@ -7,7 +7,6 @@ import re
 from typing import Any
 
 from retrieval.hybrid_retriever import comparison_topic
-from retrieval.survey import survey_question
 
 
 @dataclass(frozen=True)
@@ -33,9 +32,9 @@ class AnswerProfile:
 
 PROFILES: dict[str, AnswerProfile] = {
     "fact": AnswerProfile(
-        "fact", 3500, 900,
+        "fact", 4500, 900,
         "本题是事实定位类问题：第一句直接给出答案，必要时再用不超过 3 条要点补充条件、数字或出处细节；全文控制在 250 字以内，不要展开背景。",
-        max_passages=6,
+        max_passages=8,
     ),
     # Several asks in one question ("…对哪些省份启动了何种响应，并且安徽省预计会…？"): each part
     # may come from another document, so more passages and fewer from any one document
@@ -46,17 +45,6 @@ PROFILES: dict[str, AnswerProfile] = {
         "不要补充问题没有问到的内容；全文控制在 500 字左右。",
         max_passages=10,
         per_document=2,
-    ),
-    # What several files say about the same thing ("一般…能给多少补贴", retrieval/survey.py): the
-    # best passage of each file, answered file by file (evaluation/recall_wording_v1/REPORT.md).
-    "survey": AnswerProfile(
-        "survey", 7000, 1800,
-        "本题问的是几份资料里的一般情况，证据来自不同的文件：按文件逐条回答，每份文件一条，先写这份文件讲的是哪个项目或政策，"
-        "再写它给出的具体数字、条件或时间，并在这一条末尾标注出处；证据里没有回答这个问题的文件不要写；"
-        "不要把不同文件的数字合并成一个结论，也不要只写其中一份。全文控制在 500 字左右。",
-        max_passages=10,
-        per_document=2,
-        parent_context=False,
     ),
     "explain": AnswerProfile(
         "explain", 7000, 1800,
@@ -133,16 +121,12 @@ def multi_part_question(question: str) -> bool:
     return asks >= 2 or (asks >= 1 and bool(_JOIN_EN.search(text)))
 
 
-def classify_question(question: str, survey: bool = False, wide: bool = False) -> str:
+def classify_question(question: str) -> str:
     """"compare" | "explain" | "multi" | "fact" from the wording alone (no model call).
 
     "multi" is a fact question that asks several things; an explanation or a comparison
-    already gets as many passages and keeps its own answer shape. ``survey`` (the setting
-    survey_route): a question about what several files say is "survey"; ``wide`` (survey_wide)
-    also without a generality word (retrieval/survey.py).
+    already gets as many passages and keeps its own answer shape.
     """
-    if survey and survey_question(question, wide) is not None:
-        return "survey"
     if comparison_topic(question) is not None or _COMPARE.search(question):
         return "compare"
     if _EXPLAIN.search(question):

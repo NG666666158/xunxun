@@ -225,6 +225,11 @@ def test_a_comparison_without_evidence_returns_nothing():
 def test_a_question_type_can_set_its_own_per_document_cap():
     scores = {"1": 0.9, "2": 0.85, "3": 0.8, "4": 0.7}
     store = PoolStore(scored_hits(scores, {"4": "b" * 24}))
-    retriever = HybridRetriever(store, Embeddings(), ScoredReranker(scores), RetrieverSettings())
-    assert [h.id for h in retriever.retrieve("报销", max_keep=3)] == ["1", "2", "3"]  # the setting: no cap
+    no_decay = RetrieverSettings()
+    no_decay.rerank_doc_decay = 1.0
+    retriever = HybridRetriever(store, Embeddings(), ScoredReranker(scores), no_decay)
+    assert [h.id for h in retriever.retrieve("报销", max_keep=3)] == ["1", "2", "3"]  # no decay, no cap
     assert [h.id for h in retriever.retrieve("报销", max_keep=3, per_document=2)] == ["1", "2", "4"]
+    # With default MMR doc_decay=0.7, the second document's strong 0.7 hit is surfaced naturally.
+    mmr_retriever = HybridRetriever(store, Embeddings(), ScoredReranker(scores), RetrieverSettings())
+    assert [h.id for h in mmr_retriever.retrieve("报销", max_keep=3)] == ["1", "2", "4"]

@@ -567,7 +567,7 @@ def test_retrieve_passes_the_scope_to_the_retriever():
     retriever = RecordingRetriever()
     node = nodes(retriever=retriever)
     node.retrieve({"rewritten_query": "KV Cache", "scope_doc_ids": [DOC_A], "answer_profile": "fact"})
-    assert retriever.kwargs == {"doc_ids": {DOC_A}, "max_keep": 6}
+    assert retriever.kwargs == {"doc_ids": {DOC_A}, "max_keep": 8}
     node.retrieve({"rewritten_query": "KV Cache", "scope_doc_ids": [], "answer_profile": "compare"})
     assert retriever.kwargs == {"max_keep": 12}
 

@@ -49,7 +49,6 @@ from .answering import (
 from .document_nodes import DOCUMENT_INTENTS, DocumentNodes
 from .graph_state import State
 from . import multidoc_answer as multidoc
-from . import survey_answer
 from .guards import (
     anchor_line,
     conflicting_values,
@@ -158,12 +157,10 @@ class AgentNodes(DocumentNodes):
         if plan.intent == "find_file" and (len(scope) == 1 or self.file_search is None):
             # Asking within one file is always about its content.
             plan = plan.model_copy(update={"intent": "knowledge"})
-        survey = bool(getattr(self.settings, "survey_route", False))
-        wide = bool(getattr(self.settings, "survey_wide", False))
-        profile = classify_question(question, survey, wide)
+        profile = classify_question(question)
         if profile == "fact" and plan.rewritten_query != question:
             # "展开讲讲" is classified by what it expands into.
-            profile = classify_question(plan.rewritten_query, survey, wide)
+            profile = classify_question(plan.rewritten_query)
         return {
             "question": question,
             "temporal": temporal,
@@ -325,10 +322,6 @@ class AgentNodes(DocumentNodes):
             if self._elliptical(state.get("question", "")):
                 limits["prefer_only"] = True
         query = state["rewritten_query"]
-        if state.get("answer_profile") == "survey" and getattr(self.settings, "survey_keep_route", False):
-            # A search rewrite drops the wording that makes it a survey ("一般", "各…"): the
-            # question as asked keeps the route on a second attempt.
-            query = state.get("question") or query
         try:
             if scope:
                 hits = self.retriever.retrieve(query, mode="hybrid_rerank", doc_ids=set(scope), **limits)
@@ -749,7 +742,7 @@ class AgentNodes(DocumentNodes):
         conflicts: list[str] = []
         gaps = None
         scope = str(getattr(settings, "rejection_note", "off") or "off")
-        if scope != "off" and state.get("intent") != "summarize_file" and profile.name != "survey":
+        if scope != "off" and state.get("intent") != "summarize_file":
             # What the question pins down (a year, place, numbered subject, name) or the answer's
             # own value, missing from the evidence: the documents have the topic, not the answer.
             gaps = unanswered(state["question"], body, self._evidence_blocks(state), scope=scope)
@@ -758,8 +751,7 @@ class AgentNodes(DocumentNodes):
                 message = gaps.refusal()
                 return {"answer": message, "evidence": evidence, "citations": [], "rejection_notes": [message],
                         "grounded": False, "refused": True, "unanswered_refusal": True}
-        # Not for a survey answer: its files give different figures for different programmes on purpose.
-        if getattr(settings, "conflict_finder", False) and state.get("intent") != "summarize_file" and profile.name != "survey":
+        if getattr(settings, "conflict_finder", False) and state.get("intent") != "summarize_file":
             # The answer's value for the question's fact against a different value another passage
             # about the same subject gives ("10.48‰" / "5.48‰"): found by the code, not the model.
             blocks = self._evidence_blocks(state)
@@ -770,7 +762,7 @@ class AgentNodes(DocumentNodes):
                 # was measured and did worse (evaluation/generation_v1/REPORT.md).
                 conflicts = [conflict.line(blocks) for conflict in found]
                 answer = "\n".join(conflicts) + "\n\n" + answer
-        if getattr(settings, "anchor_note", False) and state.get("intent") != "summarize_file" and profile.name != "survey":
+        if getattr(settings, "anchor_note", False) and state.get("intent") != "summarize_file":
             # A place, year, name or title the answer talks about that none of its cited passages
             # mention: the answer may be about a similar but different subject. Said, not hidden.
             missing = missing_anchors(state["question"], body, self._evidence_blocks(state))
@@ -912,14 +904,6 @@ class AgentNodes(DocumentNodes):
                 mode = "cited+all"
             unsupported = [*result.unsupported_claims, *(f"引用的出处不在检索证据中：{c[:80]}" for c in unresolved)]
             grounded = result.grounded and not unresolved
-            if (not grounded and getattr(self.settings, "survey_answer_repair", False)
-                    and profile_for(state.get("answer_profile")).name == "survey"):
-                # A survey answer is one line per file: the lines the check could not confirm go,
-                # the confirmed ones stay (instead of a search rewrite and, usually, a refusal).
-                trimmed, dropped, left = survey_answer.drop_lines(answer, [*result.unsupported_claims, *unresolved])
-                if dropped and left:
-                    return {"answer": trimmed, "grounded": True, "unsupported_claims": [], "check_skipped": False,
-                            "check_mode": f"{mode}+dropped:{dropped}"}
             return {
                 "grounded": grounded,
                 "unsupported_claims": unsupported,

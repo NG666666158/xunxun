@@ -21,45 +21,6 @@ from retrieval.types import ChunkRecord
 from services.model_clients import SiliconFlowChat, chat_busy
 
 
-def test_survey_answer_skips_rejection_and_anchor_notes(tmp_path):
-    """Survey answers synthesize across multiple files and must not trigger single-doc rejection/anchor notes."""
-    settings = Settings(
-        _env_file=None,
-        data_dir=tmp_path,
-        rejection_note="all",
-        rejection_refusal=True,
-        anchor_note=True,
-        conflict_finder=True,
-        survey_route=True,
-    )
-
-    class StubLLM:
-        def invoke(self, _messages, **_kwargs):
-            return SimpleNamespace(content="- A指南最高资助50万元[来源：A指南.docx | 位置：p1]。")
-
-    nodes = AgentNodes(StubLLM(), retriever=None, settings=settings)
-    state = {
-        "question": "一般的创新项目申报能给多少补贴？",
-        "intent": "knowledge",
-        "answer_profile": "survey",
-        "messages": [],
-        "context_docs": [
-            {
-                "id": "d1-0",
-                "doc_id": "d1",
-                "source": "A指南.docx",
-                "locator": "p1",
-                "text": "单个项目资助资金最高不超过50万元。",
-            }
-        ],
-    }
-    out = nodes.generate_answer(state)
-    assert out["refused"] is not True if "refused" in out else True
-    assert out["rejection_notes"] == []
-    assert out["anchor_notes"] == []
-    assert "没有找到" not in out["answer"]
-
-
 def test_hedge_skipped_when_busy_or_nostream(monkeypatch):
     """First-token hedging must not fire when the model is already noted busy or tagged nostream."""
     chat_busy.clear()

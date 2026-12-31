@@ -15,7 +15,6 @@ from services.model_clients import SiliconFlowEmbeddings, SiliconFlowReranker
 from . import multipart
 from .naming import named_documents
 from .question_parts import question_parts
-from .survey import Survey, rule_name, select_by_files, select_survey, survey_question, survey_topics, topic_files, excerpt, answers_in
 from .selection import (
     PartsPolicy,
     SelectionPolicy,
@@ -23,6 +22,7 @@ from .selection import (
     crowded,
     drop_superseded,
     no_evidence,
+    select_diverse,
     select_hits,
     select_parts,
     spread_documents,
@@ -86,21 +86,8 @@ def neighbor_parent_ids(parent_id: str) -> list[str]:
 
 
 def diversify(ranked: list[SearchHit], k: int, named: list[str] | None = None, min_ratio: float = 0.05) -> list[SearchHit]:
-    """Top ``k`` by score, but containing the best hit of each named source (or the two best sources)."""
-    if not ranked:
-        return []
-    def score(hit: SearchHit) -> float:
-        return hit.rerank_score if hit.rerank_score is not None else hit.score
-
-    best: dict[str, SearchHit] = {}
-    for hit in ranked:
-        best.setdefault(hit.source, hit)
-    top = score(ranked[0])
-    wanted = [best[source] for source in (named or []) if source in best]
-    others = [hit for hit in sorted(best.values(), key=score, reverse=True) if hit not in wanted]
-    leaders = wanted + [hit for hit in others[: max(0, 2 - len(wanted))] if score(hit) >= min_ratio * top]
-    rest = [hit for hit in ranked if hit not in leaders]
-    return sorted(leaders + rest[: max(0, k - len(leaders))], key=score, reverse=True)
+    """Top ``k`` passages with MMR document diversity, reserving each named source's best hit."""
+    return select_diverse(ranked, k, named=named, min_ratio=min_ratio)
 
 
 class HybridRetriever:
@@ -163,6 +150,7 @@ class HybridRetriever:
             max_keep=cap,
             per_document=settings.rerank_per_document if per_document is None else per_document,
             no_evidence_below=getattr(settings, "rerank_no_evidence_below", 0.0),
+            doc_decay=float(getattr(settings, "rerank_doc_decay", 0.7)),
         )
 
     def retrieve(
@@ -197,19 +185,12 @@ class HybridRetriever:
         scope = set(doc_ids) if doc_ids is not None else None
         if scope is not None and not scope:
             return []
-        # "一般…能给多少补贴", "各…分别是多少": several files answer it, one line each (survey.py).
-        survey = self._survey(query, mode, top_k)
-        topic = comparison_topic(query) if mode == "hybrid_rerank" and survey is None else None
+        topic = comparison_topic(query) if mode == "hybrid_rerank" else None
         if topic is not None:
             return self._retrieve_comparison(query, topic, top_k, max_keep, query_vector, scope, per_document)
         settings = self.settings
         trace = multipart.start_trace()
-        if survey is not None and getattr(settings, "survey_file_first", False) and not (prefer_doc_ids and prefer_only):
-            # The files about the question's topic first, then each one's answering passage.
-            by_files = self._survey_by_files(query, survey, scope, max_keep, per_document, relative, trace)
-            if by_files is not None:
-                return by_files
-        parts = self._question_parts(query, mode, top_k) if survey is None else []
+        parts = self._question_parts(query, mode, top_k)
         trace.parts = parts
         part_mode = getattr(settings, "part_retrieval", "off") if parts else "off"
         trace.mode = part_mode
@@ -237,23 +218,22 @@ class HybridRetriever:
             return hits if scope is None else [hit for hit in hits if hit.doc_id in scope]
 
         candidate_limit = max(top_k or 0, self.candidate_pool())
-        survey_cap = 0
-        if survey is not None:
-            # A wider pool with few candidates per file: every likely file gets its passages scored.
-            candidate_limit = max(candidate_limit, int(getattr(settings, "survey_pool", 60)))
-            survey_cap = int(getattr(settings, "survey_candidates_per_document", 3))
         keep = top_k or self.policy(max_keep, relative=relative).max_keep
         candidates: list[SearchHit] = []
         hybrid_error: Exception | None = None
         part_lists: list[list[SearchHit]] = [[] for _ in parts]
+        card_doc_ids: list[str] = []
+        use_doc_cards = mode == "hybrid_rerank" and not top_k and hasattr(self.store, "search_doc_cards")
         if vector is not None:
             spread = mode == "hybrid_rerank" and not top_k
-            jobs = [lambda: self._pool(query, vector, candidate_limit, scope, spread, trace, survey_cap)]
+            jobs = [lambda: self._pool(query, vector, candidate_limit, scope, spread, trace, 0)]
             if part_mode == "always":
                 jobs += [
                     (lambda part=part, pv=pv: self._search_hybrid(part, pv, settings.part_search_top, scope) if pv else [])
                     for part, pv in zip(parts, part_vectors)
                 ]
+            if use_doc_cards:
+                jobs.append(lambda: self.store.search_doc_cards(query, vector, limit=6, doc_ids=scope))
             results = multipart.in_parallel(jobs)
             if isinstance(results[0], Exception):
                 hybrid_error = results[0]
@@ -261,6 +241,10 @@ class HybridRetriever:
             else:
                 candidates = results[0]
             others = results[1:]
+            if use_doc_cards:
+                found_cards = others.pop()
+                if isinstance(found_cards, list):
+                    card_doc_ids = [str(item["doc_id"]) for item in found_cards if item.get("doc_id")]
             if others:
                 part_lists = [r if isinstance(r, list) else [] for r in others]
                 trace.part_pools = [[hit.id for hit in hits] for hits in part_lists]
@@ -298,9 +282,38 @@ class HybridRetriever:
             except Exception as exc:
                 logger.warning("Search inside the previous files failed: %s", exc)
 
+        # Stage 3 generic 2-stage doc-card -> chunk bridge: documents surfaced by offline
+        # semantic doc_cards (aliases/keywords/questions) but absent from chunk RRF top-K
+        # contribute their top passages directly into the rerank pool (no domain rules).
+        if card_doc_ids and vector is not None:
+            present_docs = {hit.doc_id for hit in candidates}
+            missing_docs = [doc_id for doc_id in card_doc_ids if doc_id not in present_docs]
+            if missing_docs:
+                try:
+                    seen = {hit.id for hit in candidates}
+                    added_card_hits: list[SearchHit] = []
+                    batch_search = getattr(self.store, "search_hybrid_per_doc", None)
+                    if batch_search is not None:
+                        with timings.stage("search"):
+                            per_doc = batch_search(query, vector, missing_docs, 2)
+                        for doc_id in missing_docs:
+                            for hit in self._visible(per_doc.get(doc_id, [])):
+                                if hit.id not in seen:
+                                    seen.add(hit.id)
+                                    added_card_hits.append(hit)
+                    else:
+                        for doc_id in missing_docs:
+                            for hit in self._visible(self._search_hybrid(query, vector, 2, {doc_id})):
+                                if hit.id not in seen:
+                                    seen.add(hit.id)
+                                    added_card_hits.append(hit)
+                    if added_card_hits:
+                        candidates = candidates + added_card_hits
+                        trace.doc_card_hits = len(added_card_hits)
+                except Exception as exc:
+                    logger.debug("Doc-card chunk enrichment skipped: %s", exc)
+
         # Candidates added to the whole question's pool (scored with it, in the same request).
-        if named:
-            survey = None  # a file the question names answers it; the usual paths apply
         if parts:
             candidates = candidates + self._expansions(query, candidates, part_lists, scope, trace)
         part_jobs: list[tuple[int, list[SearchHit]]] = []
@@ -338,13 +351,6 @@ class HybridRetriever:
                 key=multipart.score_of, reverse=True,
             )
         policy = self.policy(max_keep, per_document, relative)
-        if survey is not None and not (preferred and prefer_only):
-            kept = select_survey(
-                reranked, policy, survey, files=int(getattr(settings, "survey_files", 8)),
-                floor=float(getattr(settings, "survey_floor", 0.01)), types=self._document_types(reranked),
-            )
-            trace.survey = {"ask": survey.ask, "cue": survey.cue, "files": len({hit.doc_id for hit in kept})}
-            return self._excerpts(kept, survey)
         if preferred and prefer_only and not named:
             own = [hit for hit in reranked if hit.doc_id in preferred]
             if own and multipart.score_of(own[0]) >= settings.rerank_min_score:
@@ -425,156 +431,6 @@ class HybridRetriever:
         named = named_documents(query, documents)
         # A name shared by many files ("报告") says little about which one is meant.
         return named if len(named) <= 6 else []
-
-    def _survey(self, query: str, mode: str, top_k: int | None) -> Survey | None:
-        """What kind of survey question this is (survey_route), or None."""
-        if mode != "hybrid_rerank" or top_k or not getattr(self.settings, "survey_route", False):
-            return None
-        wide = bool(getattr(self.settings, "survey_wide", False))
-        return survey_question(query, wide)
-
-    def _survey_by_files(
-        self, query: str, survey: Survey, scope: set[str] | None, max_keep: int | None, per_document: int | None,
-        relative: float | None, trace,
-    ) -> list[SearchHit] | None:
-        """A survey question answered files first (survey_file_first): the question's topic
-        is searched alone (plus offline semantic doc cards when available) and its files ranked;
-        each of the first survey_file_candidates files gives its survey_passages_per_file
-        passages closest to what is asked; the reranker scores them against the topic and
-        against the question, and ``select_by_files`` keeps one answer per file."""
-        settings = self.settings
-        if scope is None and self._named_documents(query):
-            return None
-        topics = survey_topics(query) or [query]
-        try:
-            vectors = self._embed_many(topics + [query])
-            trace.embed_texts = len(vectors)
-            limit = max(self.candidate_pool(), int(getattr(settings, "survey_pool", 60))) * self.crowd_depth
-            wanted = int(getattr(settings, "survey_file_candidates", 16))
-            extra = int(getattr(settings, "survey_question_files", 0))
-            search_jobs = [
-                (lambda topic=topic, vector=vector: self._visible(self._search_hybrid(topic, vector, limit, scope)))
-                for topic, vector in zip(topics, vectors)
-            ]
-            if extra > 0:
-                search_jobs.append(lambda: self._visible(self._search_hybrid(query, vectors[-1], limit, scope)))
-            search_results = multipart.in_parallel(search_jobs)
-            for result in search_results:
-                if isinstance(result, Exception):
-                    raise result
-            asked_found = search_results.pop() if extra > 0 else []
-            found_hits = search_results
-            lists = [topic_files(hits, wanted) for hits in found_hits]
-            # Universal Stage 2 vocabulary bridge: semantic document cards (aliases/keywords/questions).
-            if hasattr(self.store, "search_doc_cards"):
-                try:
-                    card_hits = self.store.search_doc_cards(query, vectors[-1], limit=wanted, doc_ids=scope)
-                    if card_hits:
-                        lists.append([entry["doc_id"] for entry in card_hits])
-                except Exception as exc:
-                    logger.debug("Doc card search skipped: %s", exc)
-            doc_ids: list[str] = []
-            for rank in range(wanted):
-                for found in lists:
-                    if rank < len(found) and found[rank] not in doc_ids and len(doc_ids) < wanted:
-                        doc_ids.append(found[rank])
-            if extra > 0:
-                doc_ids += [d for d in topic_files(asked_found, extra + len(doc_ids)) if d not in doc_ids][:extra]
-            per_file = int(getattr(settings, "survey_passages_per_file", 3))
-            pool: list[SearchHit] = []
-            seen: set[str] = set()
-            batch_search = getattr(self.store, "search_hybrid_per_doc", None)
-            if batch_search is not None and doc_ids:
-                with timings.stage("search"):
-                    per_doc_hits = batch_search(query, vectors[-1], doc_ids, per_file)
-                for doc_id in doc_ids:
-                    for hit in per_doc_hits.get(doc_id, ()):
-                        if hit.id not in seen:
-                            seen.add(hit.id)
-                            pool.append(hit)
-            else:
-                for doc_id in doc_ids:
-                    for hit in self._search_hybrid(query, vectors[-1], per_file, {doc_id}):
-                        if hit.id not in seen:
-                            seen.add(hit.id)
-                            pool.append(hit)
-        except Exception as exc:
-            logger.warning("Survey search by files failed; using the usual survey path: %s", exc)
-            return None
-        pool = self._current_versions(self._visible(pool))
-        if not pool:
-            return []
-        asked_pool = pool
-        if getattr(settings, "survey_excerpt_scoring", False):
-            asked_pool = [replace(hit, text=excerpt(hit.text, survey.ask) or hit.text) for hit in pool]
-            trace.extra_hits.extend(short for short, hit in zip(asked_pool, pool) if short.text != hit.text)
-        jobs = [lambda: self._rerank(query, asked_pool, trace, "whole")]
-        topic_pool = pool
-        per_topic = int(getattr(settings, "survey_topic_passages", 0) or 0)
-        if per_topic > 0:
-            counts: dict[str, int] = {}
-            topic_pool = []
-            for hit in pool:
-                counts[hit.doc_id] = counts.get(hit.doc_id, 0) + 1
-                if counts[hit.doc_id] <= per_topic:
-                    topic_pool.append(hit)
-        topic_pools = [topic_pool for _ in topics]
-        jobs += [(lambda topic=topic, part=part: self._rerank(topic, part, trace, "topic") if part else [])
-                 for topic, part in zip(topics, topic_pools)]
-        results = multipart.in_parallel(jobs)
-        failed = [result for result in results[: 1 + len(topics)] if isinstance(result, Exception)]
-        if failed:
-            logger.warning("Survey scoring failed; using the usual survey path: %s", failed[0])
-            return None
-        asked = {pool[item.index].id: item.score for item in results[0]}
-        topic_scores: dict[str, float] = {}
-        for number, result in enumerate(results[1 : 1 + len(topics)]):
-            for item in result:
-                key = topic_pools[number][item.index].id
-                topic_scores[key] = max(topic_scores.get(key, 0.0), item.score)
-        kept = select_by_files(
-            pool, topic_scores, asked, survey, self.policy(max_keep, per_document, relative),
-            files=int(getattr(settings, "survey_files", 8)),
-            topic_floor=float(getattr(settings, "survey_topic_floor", 0.05)),
-            file_floor=float(getattr(settings, "survey_file_floor", 0.01)),
-            topic_relative=float(getattr(settings, "survey_topic_relative", 0.05)),
-            types=self._document_types(pool),
-            answers=answers_in if getattr(settings, "survey_answering_files", False) else None,
-            about_asked=bool(getattr(settings, "survey_about_asked", False)),
-        )
-        for hit in kept:
-            hit.retrieval_method = "survey_files"
-        kept = self._excerpts(kept, survey)
-        trace.survey = {"ask": survey.ask, "cue": survey.cue, "route": "files", "topics": topics,
-                        "candidate_files": len(doc_ids), "pool": len(pool), "files": len({hit.doc_id for hit in kept})}
-        return kept
-
-    def _excerpts(self, kept: list[SearchHit], survey: Survey) -> list[SearchHit]:
-        """Each kept passage cut to the sentences that answer the ask (survey_excerpts,
-        survey.excerpt): the answer copies one line per file instead of hunting in a long passage."""
-        if not getattr(self.settings, "survey_excerpts", False):
-            return kept
-        out = []
-        for hit in kept:
-            short = excerpt(hit.text, survey.ask)
-            out.append(replace(hit, text=short) if short else hit)
-        return out
-
-    def _document_types(self, hits: list[SearchHit]) -> dict[str, str]:
-        """doc id -> document type: what the file's own name says (a type word, or the way
-        rule-stating papers are named), else its document card."""
-        from .doc_cards import name_doc_type
-
-        types = {hit.doc_id: name_doc_type(hit.source) or ("制度规范" if rule_name(hit.source) else "") for hit in hits}
-        missing = [doc_id for doc_id, kind in types.items() if not kind]
-        cards = getattr(self.store, "doc_cards", None)
-        if missing and cards is not None:
-            try:
-                for doc_id, card in cards(missing).items():
-                    types[doc_id] = str(card.get("doc_type") or "")
-            except Exception as exc:
-                logger.warning("Document cards unavailable: %s", exc)
-        return types
 
     # ---------------------------------------------------------------- several parts
     def _question_parts(self, query: str, mode: str, top_k: int | None) -> list[str]:

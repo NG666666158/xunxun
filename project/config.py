@@ -177,9 +177,12 @@ class Settings(BaseSettings):
     # and at most rerank_per_document from one document while other documents qualify (0: no cap).
     rerank_top_k: int = 12
     rerank_min_keep: int = 3
-    rerank_min_score: float = 0.1
-    rerank_relative_score: float = 0.1
+    rerank_min_score: float = 0.05
+    rerank_relative_score: float = 0.08
     rerank_per_document: int = 4
+    # MMR-style exponential diminishing returns per extra passage from the same document
+    # (effective_score = score * rerank_doc_decay**count). Replaces fragmented survey/diversity selectors.
+    rerank_doc_decay: float = 0.7
     # When even the best reranked passage scores below this, there is no evidence: nothing
     # is kept (rerank_min_keep does not apply) and the answer says so plainly
     # (evaluation/suite_v1/REPORT.md, fix 3). 0 turns it off.
@@ -220,64 +223,6 @@ class Settings(BaseSettings):
     #   while other files have any (0: no cap). Only a pool that some file crowds is touched: the
     #   search then goes four times deeper and the freed places go to other files' passages.
     candidate_per_document: int = 0
-    # * survey_route: a question about what several files say ("一般…能给多少补贴", "各…分别是多少",
-    #   retrieval/survey.py) takes survey_pool candidates with at most
-    #   survey_candidates_per_document from one file, and keeps the best answer-shaped passage of
-    #   each of the first survey_files files scoring at least survey_floor (rule-stating file types
-    #   first), instead of the global top passages; the answer goes file by file
-    #   (answering.PROFILES["survey"]).
-    survey_route: bool = True
-    survey_pool: int = 60
-    survey_candidates_per_document: int = 3
-    survey_files: int = 8
-    survey_floor: float = 0.01
-    # ---- Survey questions, round two (evaluation/survey_recall_v2/REPORT.md).
-    # * survey_file_first: a survey question's files are chosen first, by its topic alone
-    #   (survey.survey_topics: the question without 一般 / 能给多少 / 补贴 …, each listed topic on
-    #   its own): the first survey_file_candidates files of a search for the topics (and the first
-    #   survey_question_files other files of a search for the question itself) each give their
-    #   survey_passages_per_file passages closest to the question. The reranker scores them
-    #   against each topic and against the question. No file whose best topic score reaches
-    #   survey_topic_floor: no evidence. Otherwise the files reaching survey_file_floor and
-    #   survey_topic_relative x the best (rule-stating types first, at most survey_files) keep
-    #   their best answer-shaped passage. Replaces the survey_pool path above.
-    survey_file_first: bool = True
-    survey_file_candidates: int = 24  # round three: 16 was crowded once related words share it
-    survey_question_files: int = 8
-    survey_passages_per_file: int = 5
-    survey_topic_floor: float = 0.05
-    survey_file_floor: float = 0.01
-    survey_topic_relative: float = 0.05
-    # * Reading sentences, not passages (survey.excerpt: an amount next to a word for money, an
-    #   application date, the who-may-apply section, under their headings):
-    #   survey_excerpts: each kept passage is cut to those sentences (a passage with none stays
-    #   as it is); survey_excerpt_scoring: on the survey_file_first path the passages are scored
-    #   against the question on those sentences (the topics still on the whole passage);
-    #   survey_answering_files: files with such a sentence come before files without (an e-mail
-    #   or slides about the topic that state no amount); survey_about_asked: a file is about the
-    #   topic also by its score against the whole question.
-    survey_excerpts: bool = True
-    survey_excerpt_scoring: bool = True
-    survey_answering_files: bool = True
-    survey_about_asked: bool = False
-    # * survey_keep_route: a survey answer is not sent back to a search rewrite because its first
-    #   passage scores below relevance_threshold (the route has its own no-evidence check), and a
-    #   second attempt searches the question as asked (a rewrite loses "一般" / "各…").
-    survey_keep_route: bool = True
-    # * survey_answer_repair: in a survey answer (one cited line per file) a citation of a mistyped
-    #   file name cites the evidence file it is closest to, and the lines the fact check cannot
-    #   confirm are dropped while confirmed ones remain (rag_agent/survey_answer.py), instead of
-    #   the whole answer failing.
-    survey_answer_repair: bool = True
-    # ---- Round three (evaluation/survey_recall_v3/REPORT.md); all on, measured there.
-    # * survey_wide: a survey question also without 一般 / 通常 / 各 / 分别 / 都: a programme word
-    #   (补贴 / 资助 / 扶持 / 申报 …) with an ask (an amount, a time, who may apply, which
-    #   programmes), not pointing at one place, person, title, code, file or record
-    #   ("哪些企业能申请创新补贴", "创新项目补贴有多少", "有什么补贴可以申请").
-    survey_wide: bool = True
-    # * survey_topic_passages: whether a file is about a topic is judged on its first this many
-    #   passages (0: all survey_passages_per_file); fewer rerank tokens.
-    survey_topic_passages: int = 2
     rrf_k: int = 60
     relevance_threshold: float = 0.20
     max_retrieval_attempts: int = 2
@@ -312,7 +257,7 @@ class Settings(BaseSettings):
     term_note: bool = True
     # Fact questions: most reranked passages kept, and the fraction of the best rerank score a
     # passage needs (0: rerank_relative_score, as for every question type).
-    fact_max_passages: int = 6
+    fact_max_passages: int = 8
     fact_relative_score: float = 0.0
     # Fact questions quote the evidence sentence first, then answer.
     extract_first: bool = False

@@ -75,6 +75,9 @@ class SelectionPolicy:
     per_document: int = 0  # 0: no cap
     # The best score below this: no evidence, nothing kept (min_keep does not apply).
     no_evidence_below: float = 0.0
+    # MMR-style exponential diminishing returns per extra passage from the same document
+    # (effective_score = score * doc_decay**count). 1.0 disables decay (pure score order).
+    doc_decay: float = 0.7
 
 
 def no_evidence(ranked: list[SearchHit], policy: SelectionPolicy) -> bool:
@@ -86,8 +89,17 @@ def _score(hit: SearchHit) -> float:
     return hit.rerank_score if hit.rerank_score is not None else hit.score
 
 
-def select_hits(ranked: list[SearchHit], policy: SelectionPolicy) -> list[SearchHit]:
-    """``ranked`` is best first. Returns the kept hits, best first (none: no evidence)."""
+def select_hits(
+    ranked: list[SearchHit],
+    policy: SelectionPolicy,
+    reserved: Iterable[SearchHit] = (),
+) -> list[SearchHit]:
+    """Unified MMR document-decay selector with adaptive relative cutoff.
+
+    ``ranked`` is best first. Returns the kept hits, best first (none: no evidence).
+    ``reserved`` passages (e.g. from named sources or multi-part evidence) are seeded
+    first and count toward each document's decay and cap.
+    """
     if not ranked or no_evidence(ranked, policy):
         return []
     top = _score(ranked[0])
@@ -95,38 +107,103 @@ def select_hits(ranked: list[SearchHit], policy: SelectionPolicy) -> list[Search
     passing = [hit for hit in ranked if _score(hit) >= cutoff]
     if len(passing) < policy.min_keep:
         passing = ranked[: policy.min_keep]
-    if policy.per_document <= 0:
-        return passing[: policy.max_keep]
-    kept: list[SearchHit] = []
-    deferred: list[SearchHit] = []
+
+    seeded: list[SearchHit] = []
+    seen_ids: set[str] = set()
+    for hit in sorted(reserved, key=_score, reverse=True):
+        if hit.id not in seen_ids:
+            seen_ids.add(hit.id)
+            seeded.append(hit)
+
+    cap = max(policy.max_keep, min(len(seeded), policy.max_keep + 2)) if seeded else policy.max_keep
+    kept: list[SearchHit] = seeded[:cap]
+    ids = {hit.id for hit in kept}
     per_doc: dict[str, int] = {}
-    for hit in passing:
-        if per_doc.get(hit.doc_id, 0) < policy.per_document:
+    for hit in kept:
+        per_doc[hit.doc_id] = per_doc.get(hit.doc_id, 0) + 1
+
+    remaining = [hit for hit in passing if hit.id not in ids]
+    decay = float(policy.doc_decay)
+    if decay <= 0.0 or decay > 1.0:
+        decay = 1.0
+
+    # Greedy MMR-style selection: each additional passage from the same document is
+    # discounted by doc_decay**count, naturally spreading multi-doc/survey/comparison
+    # queries across documents while preserving deep single-doc recall when one doc dominates.
+    deferred: list[SearchHit] = []
+    if decay < 1.0:
+        pool = list(remaining)
+        while pool and len(kept) < cap:
+            best_idx = -1
+            best_eff = -1.0
+            for idx, hit in enumerate(pool):
+                count = per_doc.get(hit.doc_id, 0)
+                if policy.per_document > 0 and count >= policy.per_document:
+                    continue
+                eff = _score(hit) * (decay ** count)
+                if eff > best_eff:
+                    best_eff = eff
+                    best_idx = idx
+            if best_idx < 0:
+                deferred = pool
+                break
+            chosen = pool.pop(best_idx)
+            kept.append(chosen)
+            ids.add(chosen.id)
+            per_doc[chosen.doc_id] = per_doc.get(chosen.doc_id, 0) + 1
+    else:
+        for hit in remaining:
+            if len(kept) >= cap:
+                break
+            if policy.per_document > 0 and per_doc.get(hit.doc_id, 0) >= policy.per_document:
+                deferred.append(hit)
+                continue
             kept.append(hit)
+            ids.add(hit.id)
             per_doc[hit.doc_id] = per_doc.get(hit.doc_id, 0) + 1
-        else:
-            deferred.append(hit)
-        if len(kept) >= policy.max_keep:
+
+    # The per-document cap makes room for other documents; it never leaves slots empty.
+    for hit in deferred:
+        if len(kept) >= cap:
             break
-    # The cap makes room for other documents; it never leaves slots empty.
-    kept += deferred[: max(0, policy.max_keep - len(kept))]
+        if hit.id not in ids:
+            kept.append(hit)
+            ids.add(hit.id)
     return sorted(kept, key=_score, reverse=True)
+
+
+def select_diverse(
+    ranked: list[SearchHit],
+    k: int,
+    named: Iterable[str] | None = None,
+    min_ratio: float = 0.05,
+    doc_decay: float = 0.5,
+) -> list[SearchHit]:
+    """Top ``k`` passages with strong document diversity, guaranteeing named sources first."""
+    if not ranked or k <= 0:
+        return []
+    best: dict[str, SearchHit] = {}
+    for hit in ranked:
+        best.setdefault(hit.source, hit)
+    top = _score(ranked[0])
+    wanted = [best[source] for source in (named or []) if source in best]
+    others = [hit for hit in sorted(best.values(), key=_score, reverse=True) if hit not in wanted]
+    leaders = wanted + [hit for hit in others[: max(0, 2 - len(wanted))] if _score(hit) >= min_ratio * top]
+    policy = SelectionPolicy(
+        min_score=0.0,
+        relative=0.0,
+        min_keep=min(k, len(ranked)),
+        max_keep=k,
+        per_document=0,
+        no_evidence_below=0.0,
+        doc_decay=doc_decay,
+    )
+    return select_hits(ranked, policy, reserved=leaders)[:k]
 
 
 @dataclass(frozen=True)
 class PartsPolicy:
-    """How a question of several parts is cut (evaluation/multidoc_v1/REPORT.md, method 1).
-
-    A document that answers one part of the question scores low against the whole of it,
-    so the usual floors drop it. These keep it while it still stands out:
-
-    * ``doc_first``: before anything else, the best passage of up to this many documents
-      whose best passage clears ``doc_floor`` (absolute) and ``doc_relative`` x the best
-      score: one document per part answers more parts than a second passage of the first;
-    * ``reserved``: passages kept whatever their score against the whole question (the
-      best match of each part, see ``part_bests``), at most ``part_quota`` per part;
-    * the rest of the slots go to the usual cut (``select_hits``).
-    """
+    """How a question of several parts reserves per-part evidence before unified selection."""
 
     doc_first: int = 0
     doc_floor: float = 0.0
@@ -140,16 +217,9 @@ def select_parts(
     parts: PartsPolicy,
     part_hits: Iterable[list[SearchHit]] = (),
 ) -> list[SearchHit]:
-    """``select_hits`` for a question of several parts.
-
-    ``part_hits[i]`` is part i's best passages, best first, each scored by part i's own
-    ranking (the reranker on the part's text, or a lexical match); the caller has already
-    dropped those below the part's floor. A reserved passage that is also in ``ranked``
-    keeps the better of its two scores, so the evidence of every part comes first.
-    """
+    """Reserve per-part / doc-first leaders and delegate to the unified ``select_hits``."""
     if not ranked or no_evidence(ranked, policy):
         return []
-    usual = select_hits(ranked, policy)
     top = _score(ranked[0])
     by_id = {hit.id: hit for hit in ranked}
     reserved: dict[str, SearchHit] = {}
@@ -174,31 +244,7 @@ def select_parts(
                 break
             leaders += 1
             reserved.setdefault(hit.id, hit)
-    if not reserved:
-        return usual
-    cap = max(policy.max_keep, min(len(reserved), policy.max_keep + 2))
-    # Reserved passages first (the best of them if there are too many), then the usual
-    # cut fills what is left, keeping its per-document cap.
-    kept = sorted(reserved.values(), key=_score, reverse=True)[:cap]
-    ids = {hit.id for hit in kept}
-    per_doc: dict[str, int] = {}
-    for hit in kept:
-        per_doc[hit.doc_id] = per_doc.get(hit.doc_id, 0) + 1
-    deferred: list[SearchHit] = []
-    for hit in usual:
-        if len(kept) >= cap:
-            break
-        if hit.id in ids:
-            continue
-        if policy.per_document > 0 and per_doc.get(hit.doc_id, 0) >= policy.per_document:
-            deferred.append(hit)
-            continue
-        kept.append(hit)
-        ids.add(hit.id)
-        per_doc[hit.doc_id] = per_doc.get(hit.doc_id, 0) + 1
-    # As in select_hits, the per-document cap never leaves slots empty.
-    kept += deferred[: max(0, cap - len(kept))]
-    return sorted(kept, key=_score, reverse=True)
+    return select_hits(ranked, policy, reserved=reserved.values())
 
 
 # Version marks in file names: "v2", "V1.3", "第2版", "(1)", "副本", "终版"... Dates and

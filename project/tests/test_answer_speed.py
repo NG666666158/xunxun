@@ -59,7 +59,7 @@ def test_context_budget_follows_the_answer_profile():
     children = [{"id": str(i), "parent_id": f"p{i}", "text": "x", "source": "a.pdf"} for i in range(6)]
     fact = nodes.build_context({"retrieve_chunks": children, "answer_profile": "fact"})["context_docs"]
     compare = nodes.build_context({"retrieve_chunks": children, "answer_profile": "compare"})["context_docs"]
-    assert len(fact) == 2 and len(compare) == 6
+    assert len(fact) == 3 and len(compare) == 6
 
 
 # --- planner skip --------------------------------------------------------------------

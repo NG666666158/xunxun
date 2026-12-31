@@ -39,12 +39,10 @@ RETRIEVAL_FIELDS = (
     "parent_chunk_size", "child_chunk_size", "child_chunk_overlap", "chunk_context_prefix",
     "dense_top_k", "sparse_top_k", "fusion_top_k", "candidate_auto_scale", "candidate_pool_max",
     "rerank_top_k", "rerank_min_keep", "rerank_min_score", "rerank_relative_score",
-    "rerank_per_document", "rerank_no_evidence_below", "rrf_k", "context_token_budget", "embedding_dimension",
+    "rerank_per_document", "rerank_doc_decay", "rerank_no_evidence_below", "rrf_k", "context_token_budget", "embedding_dimension",
     "part_retrieval", "part_rerank", "part_search_top", "part_rerank_top", "part_min_score", "part_quota",
     "multipart_doc_first", "multipart_doc_floor", "bridge_terms", "bridge_top", "neighbor_parents", "prefer_named_files",
     "candidate_per_document",
-    "survey_route", "survey_pool", "survey_candidates_per_document", "survey_files", "survey_floor",
-    "survey_file_first", "survey_excerpts", "survey_excerpt_scoring", "survey_answering_files", "survey_about_asked", "survey_keep_route", "survey_answer_repair", "survey_wide", "survey_topic_passages", "survey_file_candidates", "survey_question_files", "survey_passages_per_file", "survey_topic_floor", "survey_file_floor", "survey_topic_relative",
 )
 
 

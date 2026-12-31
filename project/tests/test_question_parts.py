@@ -68,7 +68,7 @@ def test_multi_part_questions_keep_ten_passages_two_per_document():
     assert multi.context_budget == PROFILES["explain"].context_budget > fact.context_budget
     assert retrieval_limits("multi") == {"max_keep": 10, "per_document": 2}
     # Every other type keeps its cap and the setting's per-document cap.
-    assert retrieval_limits("fact") == {"max_keep": 6}
+    assert retrieval_limits("fact") == {"max_keep": 8}
     assert retrieval_limits("explain") == {"max_keep": 10}
     assert retrieval_limits("compare") == {"max_keep": 12}
 
@@ -92,7 +92,7 @@ def test_the_retrieve_node_passes_the_multi_part_caps():
     node = AgentNodes(None, retriever, settings())
     node.retrieve({"rewritten_query": "x", "answer_profile": "multi"})
     node.retrieve({"rewritten_query": "x", "answer_profile": "fact", "scope_doc_ids": ["d1"]})
-    assert retriever.calls == [{"max_keep": 10, "per_document": 2}, {"max_keep": 6, "doc_ids": {"d1"}}]
+    assert retriever.calls == [{"max_keep": 10, "per_document": 2}, {"max_keep": 8, "doc_ids": {"d1"}}]
 
 
 def test_analyze_query_marks_a_multi_part_question():
