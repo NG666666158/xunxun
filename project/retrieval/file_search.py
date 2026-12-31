@@ -248,6 +248,11 @@ class FileSearchService:
             if hasattr(self.store, "search_file_entries"):
                 with timings.stage("search"):
                     entries = self.store.search_file_entries(topic, vector, limit=ENTRY_POOL, doc_ids=doc_ids)
+            if hasattr(self.store, "search_doc_cards"):
+                known_entries = {entry["doc_id"] for entry in entries}
+                with timings.stage("search"):
+                    card_entries = self.store.search_doc_cards(topic, vector, limit=ENTRY_POOL, doc_ids=doc_ids)
+                entries += [entry for entry in card_entries if entry["doc_id"] not in known_entries]
             if typed and not pure:
                 seen = {hit.id for hit in chunks}
                 chunks += [hit for hit in self._search_chunks(topic, vector, set(typed), TYPE_CHUNK_POOL)

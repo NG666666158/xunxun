@@ -12,10 +12,10 @@ from typing import Callable, Iterable, Literal, Sequence
 from config import Settings, get_settings
 from core import timings
 from services.model_clients import SiliconFlowEmbeddings, SiliconFlowReranker
-from . import multipart, wording
+from . import multipart
 from .naming import named_documents
 from .question_parts import question_parts
-from .survey import Survey, rule_name, select_by_files, select_survey, survey_question, survey_topics, place_names, related_topics, topic_files, excerpt, answers_in
+from .survey import Survey, rule_name, select_by_files, select_survey, survey_question, survey_topics, topic_files, excerpt, answers_in
 from .selection import (
     PartsPolicy,
     SelectionPolicy,
@@ -213,23 +213,15 @@ class HybridRetriever:
         trace.parts = parts
         part_mode = getattr(settings, "part_retrieval", "off") if parts else "off"
         trace.mode = part_mode
-        # Everyday wording ("能给多少补贴") searched beside the documents' own words (wording.py).
-        expansion = self._wording(query, mode, top_k)
-        trace.wording = expansion.to_dict() if expansion else {}
-        wording_vector: list[float] | None = None
         vector = query_vector
         part_vectors: list[list[float] | None] = [None] * len(parts)
         embedding_error: Exception | None = None
-        if vector is None or part_mode == "always" or expansion is not None:
-            # The parts and the expanded question go in the same request as the question: no
-            # extra round trip.
+        if vector is None or part_mode == "always":
+            # The parts go in the same request as the question: no extra round trip.
             texts = ([query] if vector is None else []) + (parts if part_mode == "always" else [])
-            texts += [expansion.text] if expansion is not None else []
             try:
                 vectors = self._embed_many(texts)
                 trace.embed_texts = len(texts)
-                if expansion is not None:
-                    wording_vector, vectors = vectors[-1], vectors[:-1]
                 if vector is None:
                     vector, vectors = vectors[0], vectors[1:]
                 if part_mode == "always":
@@ -254,7 +246,6 @@ class HybridRetriever:
         candidates: list[SearchHit] = []
         hybrid_error: Exception | None = None
         part_lists: list[list[SearchHit]] = [[] for _ in parts]
-        wording_hits: list[SearchHit] = []
         if vector is not None:
             spread = mode == "hybrid_rerank" and not top_k
             jobs = [lambda: self._pool(query, vector, candidate_limit, scope, spread, trace, survey_cap)]
@@ -263,17 +254,6 @@ class HybridRetriever:
                     (lambda part=part, pv=pv: self._search_hybrid(part, pv, settings.part_search_top, scope) if pv else [])
                     for part, pv in zip(parts, part_vectors)
                 ]
-            if wording_vector is not None:
-                if survey is not None:
-                    jobs.append(
-                        lambda: self._pool(expansion.text, wording_vector, candidate_limit, scope, True, None, survey_cap)
-                    )
-                else:
-                    jobs.append(
-                        lambda: self._search_hybrid(
-                            expansion.text, wording_vector, getattr(settings, "wording_search_top", 40), scope
-                        )
-                    )
             results = multipart.in_parallel(jobs)
             if isinstance(results[0], Exception):
                 hybrid_error = results[0]
@@ -281,9 +261,6 @@ class HybridRetriever:
             else:
                 candidates = results[0]
             others = results[1:]
-            if wording_vector is not None:
-                found = others.pop()
-                wording_hits = found if isinstance(found, list) else []
             if others:
                 part_lists = [r if isinstance(r, list) else [] for r in others]
                 trace.part_pools = [[hit.id for hit in hits] for hits in part_lists]
@@ -324,9 +301,8 @@ class HybridRetriever:
         # Candidates added to the whole question's pool (scored with it, in the same request).
         if named:
             survey = None  # a file the question names answers it; the usual paths apply
-        if parts or wording_hits:
-            wording_top = candidate_limit // 2 if survey is not None else getattr(settings, "wording_top", 20)
-            candidates = candidates + self._expansions(query, candidates, part_lists, scope, trace, wording_hits, wording_top)
+        if parts:
+            candidates = candidates + self._expansions(query, candidates, part_lists, scope, trace)
         part_jobs: list[tuple[int, list[SearchHit]]] = []
         if part_mode == "always" and getattr(settings, "part_rerank", "part") == "part":
             part_jobs = [(i, self._visible(hits)[: settings.part_rerank_top]) for i, hits in enumerate(part_lists)]
@@ -337,27 +313,10 @@ class HybridRetriever:
             # few best candidates are scored against the part at the same time.
             jobs = [lambda: self._rerank(query, candidates, trace, "whole")]
             jobs += [(lambda i=i, hits=hits: self._rerank(parts[i], hits, trace, "part")) for i, hits in part_jobs]
-            # An expanded question is also scored in the documents' own words (wording_rescore);
-            # a passage keeps the better of its two scores.
-            second = expansion is not None and bool(getattr(settings, "wording_rescore", False))
-            if second:
-                jobs.append(lambda: self._rerank(expansion.text, candidates, trace, "wording"))
             results = multipart.in_parallel(jobs)
             if isinstance(results[0], Exception):
                 raise results[0]
             rankings = results[0]
-            if second:
-                other = results.pop()
-                # Outside a survey, a question with no evidence as asked stays without: the second
-                # scoring only reorders what the first found relevant.
-                floor = float(getattr(settings, "rerank_no_evidence_below", 0.0) or 0.0)
-                unfounded = survey is None and bool(rankings) and rankings[0].score < floor
-                if not isinstance(other, Exception) and not unfounded:
-                    better = {item.index: item.score for item in other}
-                    rankings = sorted(
-                        (type(item)(index=item.index, score=max(item.score, better.get(item.index, 0.0))) for item in rankings),
-                        key=lambda item: -item.score,
-                    )
         except Exception as exc:
             logger.warning("Reranker failed; returning RRF order: %s", exc)
             return candidates[:keep]
@@ -472,72 +431,54 @@ class HybridRetriever:
         if mode != "hybrid_rerank" or top_k or not getattr(self.settings, "survey_route", False):
             return None
         wide = bool(getattr(self.settings, "survey_wide", False))
-        return survey_question(query, wide, self.survey_places() if wide else frozenset())
-
-    def survey_places(self) -> frozenset[str]:
-        """The places the library's file names start with (survey.place_names), for survey_wide."""
-        documents = self._documents()
-        key = tuple(source for _, source in documents)
-        cached = getattr(self, "_places", None)
-        if cached is None or cached[0] != key:
-            self._places = cached = (key, place_names(key))
-        return cached[1]
+        return survey_question(query, wide)
 
     def _survey_by_files(
         self, query: str, survey: Survey, scope: set[str] | None, max_keep: int | None, per_document: int | None,
         relative: float | None, trace,
     ) -> list[SearchHit] | None:
         """A survey question answered files first (survey_file_first): the question's topic
-        ("考技能证书一般能领多少补贴" -> "考 技能 证书") is searched alone and its files ranked;
+        is searched alone (plus offline semantic doc cards when available) and its files ranked;
         each of the first survey_file_candidates files gives its survey_passages_per_file
-        passages closest to what is asked; the reranker scores them against the topic (is the
-        file about it?) and against the question (which passage answers it?), and
-        ``select_by_files`` keeps one answer per file. None: the usual survey path instead (a
-        file the question names, a failed search or scoring)."""
+        passages closest to what is asked; the reranker scores them against the topic and
+        against the question, and ``select_by_files`` keeps one answer per file."""
         settings = self.settings
         if scope is None and self._named_documents(query):
             return None
         topics = survey_topics(query) or [query]
-        own_count = len(topics)
-        if getattr(settings, "survey_topic_related", False):
-            # Programmes under the topic that do not use its word (survey.RELATED_TOPICS).
-            topics = topics + related_topics(topics)
-        expansion = self._wording(query, "hybrid_rerank", None)
-        asked_text = expansion.text if expansion is not None else query
         try:
-            vectors = self._embed_many(topics + [asked_text])
+            vectors = self._embed_many(topics + [query])
             trace.embed_texts = len(vectors)
             limit = max(self.candidate_pool(), int(getattr(settings, "survey_pool", 60))) * self.crowd_depth
             wanted = int(getattr(settings, "survey_file_candidates", 16))
             extra = int(getattr(settings, "survey_question_files", 0))
-            # Run each topic search (and optional question-word search) in parallel.
             search_jobs = [
                 (lambda topic=topic, vector=vector: self._visible(self._search_hybrid(topic, vector, limit, scope)))
                 for topic, vector in zip(topics, vectors)
             ]
             if extra > 0:
-                search_jobs.append(lambda: self._visible(self._search_hybrid(asked_text, vectors[-1], limit, scope)))
+                search_jobs.append(lambda: self._visible(self._search_hybrid(query, vectors[-1], limit, scope)))
             search_results = multipart.in_parallel(search_jobs)
             for result in search_results:
                 if isinstance(result, Exception):
                     raise result
             asked_found = search_results.pop() if extra > 0 else []
             found_hits = search_results
-            if len(topics) > own_count:
-                # A file found only through a related programme word must be named like a paper
-                # that states rules ("…实施方案", "…指导意见"): a business plan or a report that
-                # mentions 研发 is not an innovation programme.
-                own_files = {doc_id for hits in found_hits[:own_count] for doc_id in topic_files(hits, wanted)}
-                found_hits = found_hits[:own_count] + [
-                    [hit for hit in hits if hit.doc_id in own_files or rule_name(hit.source)] for hits in found_hits[own_count:]]
             lists = [topic_files(hits, wanted) for hits in found_hits]
+            # Universal Stage 2 vocabulary bridge: semantic document cards (aliases/keywords/questions).
+            if hasattr(self.store, "search_doc_cards"):
+                try:
+                    card_hits = self.store.search_doc_cards(query, vectors[-1], limit=wanted, doc_ids=scope)
+                    if card_hits:
+                        lists.append([entry["doc_id"] for entry in card_hits])
+                except Exception as exc:
+                    logger.debug("Doc card search skipped: %s", exc)
             doc_ids: list[str] = []
             for rank in range(wanted):
                 for found in lists:
                     if rank < len(found) and found[rank] not in doc_ids and len(doc_ids) < wanted:
                         doc_ids.append(found[rank])
             if extra > 0:
-                # Files the question's own words find (a programme the topic word does not name).
                 doc_ids += [d for d in topic_files(asked_found, extra + len(doc_ids)) if d not in doc_ids][:extra]
             per_file = int(getattr(settings, "survey_passages_per_file", 3))
             pool: list[SearchHit] = []
@@ -545,7 +486,7 @@ class HybridRetriever:
             batch_search = getattr(self.store, "search_hybrid_per_doc", None)
             if batch_search is not None and doc_ids:
                 with timings.stage("search"):
-                    per_doc_hits = batch_search(asked_text, vectors[-1], doc_ids, per_file)
+                    per_doc_hits = batch_search(query, vectors[-1], doc_ids, per_file)
                 for doc_id in doc_ids:
                     for hit in per_doc_hits.get(doc_id, ()):
                         if hit.id not in seen:
@@ -553,7 +494,7 @@ class HybridRetriever:
                             pool.append(hit)
             else:
                 for doc_id in doc_ids:
-                    for hit in self._search_hybrid(asked_text, vectors[-1], per_file, {doc_id}):
+                    for hit in self._search_hybrid(query, vectors[-1], per_file, {doc_id}):
                         if hit.id not in seen:
                             seen.add(hit.id)
                             pool.append(hit)
@@ -563,16 +504,11 @@ class HybridRetriever:
         pool = self._current_versions(self._visible(pool))
         if not pool:
             return []
-        # Which passage of a file answers is judged on its answering sentences when
-        # survey_excerpt_scoring is on (the topic on the whole passage).
         asked_pool = pool
         if getattr(settings, "survey_excerpt_scoring", False):
             asked_pool = [replace(hit, text=excerpt(hit.text, survey.ask) or hit.text) for hit in pool]
-            # What was scored, for the evaluation's mapping of scored texts back to passages.
             trace.extra_hits.extend(short for short, hit in zip(asked_pool, pool) if short.text != hit.text)
         jobs = [lambda: self._rerank(query, asked_pool, trace, "whole")]
-        # Whether a file is about a topic is judged on its first survey_topic_passages passages
-        # (its closest to the question); all of them are scored against the question.
         topic_pool = pool
         per_topic = int(getattr(settings, "survey_topic_passages", 0) or 0)
         if per_topic > 0:
@@ -585,28 +521,17 @@ class HybridRetriever:
         topic_pools = [topic_pool for _ in topics]
         jobs += [(lambda topic=topic, part=part: self._rerank(topic, part, trace, "topic") if part else [])
                  for topic, part in zip(topics, topic_pools)]
-        second = asked_text != query
-        if second:
-            jobs.append(lambda: self._rerank(asked_text, asked_pool, trace, "wording"))
         results = multipart.in_parallel(jobs)
         failed = [result for result in results[: 1 + len(topics)] if isinstance(result, Exception)]
         if failed:
             logger.warning("Survey scoring failed; using the usual survey path: %s", failed[0])
             return None
         asked = {pool[item.index].id: item.score for item in results[0]}
-        if second and not isinstance(results[-1], Exception):
-            for item in results[-1]:
-                key = pool[item.index].id
-                asked[key] = max(asked.get(key, 0.0), item.score)
-        # A passage is about the topic when it is about any one of the listed topics.
         topic_scores: dict[str, float] = {}
-        own_scores: dict[str, float] = {}
         for number, result in enumerate(results[1 : 1 + len(topics)]):
             for item in result:
                 key = topic_pools[number][item.index].id
                 topic_scores[key] = max(topic_scores.get(key, 0.0), item.score)
-                if number < own_count:
-                    own_scores[key] = max(own_scores.get(key, 0.0), item.score)
         kept = select_by_files(
             pool, topic_scores, asked, survey, self.policy(max_keep, per_document, relative),
             files=int(getattr(settings, "survey_files", 8)),
@@ -616,7 +541,6 @@ class HybridRetriever:
             types=self._document_types(pool),
             answers=answers_in if getattr(settings, "survey_answering_files", False) else None,
             about_asked=bool(getattr(settings, "survey_about_asked", False)),
-            own_topic=own_scores if len(topics) > own_count else None,
         )
         for hit in kept:
             hit.retrieval_method = "survey_files"
@@ -651,12 +575,6 @@ class HybridRetriever:
             except Exception as exc:
                 logger.warning("Document cards unavailable: %s", exc)
         return types
-
-    def _wording(self, query: str, mode: str, top_k: int | None) -> wording.Expansion | None:
-        """The question with the documents' words for its subject (wording_expansion), or None."""
-        if mode != "hybrid_rerank" or top_k or not getattr(self.settings, "wording_expansion", False):
-            return None
-        return wording.expand(query)
 
     # ---------------------------------------------------------------- several parts
     def _question_parts(self, query: str, mode: str, top_k: int | None) -> list[str]:
@@ -749,11 +667,9 @@ class HybridRetriever:
 
     def _expansions(
         self, query: str, candidates: list[SearchHit], part_lists: list[list[SearchHit]], scope: set[str] | None, trace,
-        wording_hits: Sequence[SearchHit] = (), wording_top: int = 20,
     ) -> list[SearchHit]:
-        """Candidates scored with the whole question: the expanded question's new candidates
-        (wording_expansion), each part's new candidates (part_rerank "whole"), bridge-term BM25
-        hits, and the parents next to the best documents' hits."""
+        """Candidates scored with the whole question: each part's new candidates (part_rerank "whole"),
+        bridge-term BM25 hits, and the parents next to the best documents' hits."""
         settings = self.settings
         seen = {hit.id for hit in candidates}
         extra: list[SearchHit] = []
@@ -770,8 +686,6 @@ class HybridRetriever:
                 trace.extra_kinds[hit.id] = kind
                 added += 1
 
-        if wording_hits:
-            add(list(wording_hits), "wording", wording_top)
         if not trace.parts:
             trace.extra = [hit.id for hit in extra]
             trace.extra_hits = extra

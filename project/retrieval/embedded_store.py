@@ -199,8 +199,8 @@ class EmbeddedStore:
                     embedding float[{dim}] distance_metric=cosine
                 );
 
-                -- What kind of document each file is (retrieval/doc_cards.py), written by the
-                -- chat model from the file name and opening; matched as a field, not searched.
+                -- Semantic document cards (retrieval/doc_cards.py, v4): offline LLM metadata +
+                -- doc-level FTS5 & dense vector index for zero-rule vocabulary bridging.
                 CREATE TABLE IF NOT EXISTS doc_cards (
                     doc_id TEXT PRIMARY KEY,
                     doc_type TEXT NOT NULL,
@@ -208,6 +208,11 @@ class EmbeddedStore:
                     subject TEXT NOT NULL,
                     period TEXT NOT NULL,
                     summary TEXT NOT NULL,
+                    aliases TEXT NOT NULL DEFAULT '[]',
+                    keywords TEXT NOT NULL DEFAULT '[]',
+                    entities TEXT NOT NULL DEFAULT '[]',
+                    key_questions TEXT NOT NULL DEFAULT '[]',
+                    search_text TEXT NOT NULL DEFAULT '',
                     input_hash TEXT NOT NULL,
                     version INTEGER NOT NULL,
                     tokens INTEGER NOT NULL DEFAULT 0,
@@ -215,8 +220,27 @@ class EmbeddedStore:
                     created_at TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS doc_cards_type ON doc_cards(doc_type);
+                CREATE VIRTUAL TABLE IF NOT EXISTS doc_cards_fts USING fts5(
+                    tokens, tokenize = 'unicode61 remove_diacritics 0'
+                );
+                CREATE VIRTUAL TABLE IF NOT EXISTS doc_cards_vec USING vec0(
+                    embedding float[{dim}] distance_metric=cosine
+                );
                 """
             )
+            # Non-destructive migration for pre-Stage-2 SQLite databases.
+            existing_card_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(doc_cards)")}
+            for col_name, col_default in (
+                ("aliases", "'[]'"),
+                ("keywords", "'[]'"),
+                ("entities", "'[]'"),
+                ("key_questions", "'[]'"),
+                ("search_text", "''"),
+            ):
+                if col_name not in existing_card_cols:
+                    self._conn.execute(
+                        f"ALTER TABLE doc_cards ADD COLUMN {col_name} TEXT NOT NULL DEFAULT {col_default}"
+                    )
             row = self._conn.execute("SELECT value FROM store_meta WHERE key = 'embedding_dimension'").fetchone()
             if row is None:
                 self._conn.execute(
@@ -288,7 +312,7 @@ class EmbeddedStore:
         self._delete_rowids(rowids)
         self._delete_file_entry(doc_id)
         if not keep_card:
-            self._conn.execute("DELETE FROM doc_cards WHERE doc_id = ?", (doc_id,))
+            self._delete_doc_card(doc_id)
 
     def purge_document(self, doc_id: str) -> None:
         """``delete_document`` for good: the deleted rows are overwritten in the file, not just
@@ -308,7 +332,7 @@ class EmbeddedStore:
         old segments still hold deleted words), rebuild the file (VACUUM writes only live
         pages) and empty the write-ahead log. About a second for 4,000 chunks."""
         with self._lock:
-            for table in ("chunks_fts", "file_entries_fts"):
+            for table in ("chunks_fts", "file_entries_fts", "doc_cards_fts"):
                 self._conn.execute(f"INSERT INTO {table}({table}) VALUES('optimize')")
             self._conn.execute("VACUUM")
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -317,6 +341,8 @@ class EmbeddedStore:
         with self._lock:
             self._conn.executescript(
                 """
+                DROP TABLE IF EXISTS doc_cards_vec;
+                DROP TABLE IF EXISTS doc_cards_fts;
                 DROP TABLE IF EXISTS doc_cards;
                 DROP TABLE IF EXISTS file_entries_vec;
                 DROP TABLE IF EXISTS file_entries_fts;
@@ -362,7 +388,7 @@ class EmbeddedStore:
         with self._lock, self._transaction():
             self._delete_file_entry(new_doc_id)
             self._conn.execute("UPDATE file_entries SET doc_id = ? WHERE doc_id = ?", (new_doc_id, old_doc_id))
-            self._conn.execute("DELETE FROM doc_cards WHERE doc_id = ?", (new_doc_id,))
+            self._delete_doc_card(new_doc_id)
             self._conn.execute("UPDATE doc_cards SET doc_id = ? WHERE doc_id = ?", (new_doc_id, old_doc_id))
             return self._conn.execute(
                 "UPDATE chunks SET doc_id = ?, parent_id = ? || substr(parent_id, ?) WHERE doc_id = ?",
@@ -729,23 +755,89 @@ class EmbeddedStore:
 
     # ---------------- document cards ----------------
 
-    _CARD_FIELDS = ("doc_type", "label", "subject", "period", "summary", "input_hash", "version", "tokens", "model",
-                    "created_at")
+    _CARD_LIST_FIELDS = ("aliases", "keywords", "entities", "key_questions")
+    _CARD_FIELDS = (
+        "doc_type", "label", "subject", "period", "summary",
+        "aliases", "keywords", "entities", "key_questions", "search_text",
+        "input_hash", "version", "tokens", "model", "created_at",
+    )
 
-    def upsert_doc_card(self, doc_id: str, card: dict[str, Any]) -> None:
+    @staticmethod
+    def _encode_card_list(value: Any) -> str:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.startswith("["):
+                return stripped
+            items = [part.strip() for part in re.split(r"[,，、;；\n]+", stripped) if part.strip()]
+            return json.dumps(items, ensure_ascii=False)
+        if isinstance(value, (list, tuple)):
+            return json.dumps([str(v).strip() for v in value if str(v).strip()], ensure_ascii=False)
+        return "[]"
+
+    @staticmethod
+    def _decode_card_list(value: Any) -> list[str]:
+        if isinstance(value, list):
+            return [str(v) for v in value if str(v).strip()]
+        if not value:
+            return []
+        try:
+            parsed = json.loads(str(value))
+            return [str(v) for v in parsed if str(v).strip()] if isinstance(parsed, list) else []
+        except ValueError:
+            return []
+
+    @classmethod
+    def _default_card_search_text(cls, card: dict[str, Any]) -> str:
+        parts = [str(card.get(k) or "").strip() for k in ("doc_type", "label", "subject", "period", "summary")]
+        for k in cls._CARD_LIST_FIELDS:
+            items = cls._decode_card_list(card.get(k)) if isinstance(card.get(k), str) else (card.get(k) or [])
+            if items:
+                parts.append(" ".join(str(x) for x in items if str(x).strip()))
+        return "\n".join(p for p in parts if p)
+
+    def _delete_doc_card(self, doc_id: str) -> None:
+        row = self._conn.execute("SELECT rowid FROM doc_cards WHERE doc_id = ?", (doc_id,)).fetchone()
+        if row:
+            self._conn.execute("DELETE FROM doc_cards_vec WHERE rowid = ?", (row[0],))
+            self._conn.execute("DELETE FROM doc_cards_fts WHERE rowid = ?", (row[0],))
+            self._conn.execute("DELETE FROM doc_cards WHERE rowid = ?", (row[0],))
+
+    def upsert_doc_card(self, doc_id: str, card: dict[str, Any], vector: list[float] | None = None) -> None:
         if not _DOC_ID.fullmatch(doc_id):
             raise ValueError("Invalid document id")
-        values = [card.get(field, 0 if field in ("version", "tokens") else "") for field in self._CARD_FIELDS]
+        search_text = str(card.get("search_text") or "").strip() or self._default_card_search_text(card)
+        values: list[Any] = []
+        for field in self._CARD_FIELDS:
+            if field in self._CARD_LIST_FIELDS:
+                values.append(self._encode_card_list(card.get(field)))
+            elif field == "search_text":
+                values.append(search_text)
+            else:
+                values.append(card.get(field, 0 if field in ("version", "tokens") else ""))
+        blob: bytes | None = None
+        if vector is not None:
+            dim = int(self.settings.embedding_dimension)
+            arr = np.asarray(vector, dtype=np.float32)
+            if arr.shape != (dim,):
+                raise ValueError(f"Embedding dimension mismatch: configured {dim}, received {arr.shape}")
+            blob = arr.tobytes()
+        tokens = " ".join(tokenize(search_text)) if search_text else ""
         with self._lock, self._transaction():
-            self._conn.execute(
-                f"INSERT OR REPLACE INTO doc_cards(doc_id, {', '.join(self._CARD_FIELDS)}) "
+            self._delete_doc_card(doc_id)
+            cursor = self._conn.execute(
+                f"INSERT INTO doc_cards(doc_id, {', '.join(self._CARD_FIELDS)}) "
                 f"VALUES (?, {', '.join('?' * len(self._CARD_FIELDS))})",
                 (doc_id, *values),
             )
+            rowid = cursor.lastrowid
+            if tokens:
+                self._conn.execute("INSERT INTO doc_cards_fts(rowid, tokens) VALUES (?, ?)", (rowid, tokens))
+            if blob is not None:
+                self._conn.execute("INSERT INTO doc_cards_vec(rowid, embedding) VALUES (?, ?)", (rowid, blob))
 
     def delete_doc_card(self, doc_id: str) -> None:
         with self._lock, self._transaction():
-            self._conn.execute("DELETE FROM doc_cards WHERE doc_id = ?", (doc_id,))
+            self._delete_doc_card(doc_id)
 
     def doc_card_hashes(self) -> dict[str, str]:
         with self._reading() as conn:
@@ -765,7 +857,71 @@ class EmbeddedStore:
             rows = conn.execute(
                 f"SELECT doc_id, {', '.join(self._CARD_FIELDS)} FROM doc_cards{where}", params
             ).fetchall()
-        return {row[0]: dict(zip(self._CARD_FIELDS, row[1:])) for row in rows}
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            record = dict(zip(self._CARD_FIELDS, row[1:]))
+            for field in self._CARD_LIST_FIELDS:
+                record[field] = self._decode_card_list(record.get(field))
+            out[row[0]] = record
+        return out
+
+    def search_doc_cards(
+        self,
+        query: str,
+        vector: list[float] | None = None,
+        limit: int = 12,
+        doc_ids: Iterable[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Hybrid (RRF) search over semantic document cards (doc_cards_vec + doc_cards_fts)."""
+        match = build_match_query(query)
+        scope, params = "", []
+        if doc_ids is not None:
+            ids = sorted(set(doc_ids))
+            if not ids:
+                return []
+            scope, params = "c.doc_id IN (SELECT value FROM json_each(?))", [json.dumps(ids)]
+        dense_rows: list[tuple[Any, ...]] = []
+        sparse_rows: list[tuple[Any, ...]] = []
+        with self._reading(snapshot=True) as conn:
+            if vector is not None:
+                blob = np.asarray(vector, dtype=np.float32).tobytes()
+                dense_rows = conn.execute(
+                    f"""
+                    SELECT c.doc_id, c.doc_type, c.subject, c.summary, c.search_text,
+                           vec_distance_cosine(v.embedding, ?) AS distance
+                    FROM doc_cards c JOIN doc_cards_vec v ON v.rowid = c.rowid
+                    {"WHERE " + scope if scope else ""}
+                    ORDER BY distance LIMIT ?
+                    """,
+                    (blob, *params, int(limit)),
+                ).fetchall()
+            if match:
+                sparse_rows = conn.execute(
+                    f"""
+                    SELECT c.doc_id, c.doc_type, c.subject, c.summary, c.search_text,
+                           bm25(doc_cards_fts) AS score
+                    FROM doc_cards_fts JOIN doc_cards c ON c.rowid = doc_cards_fts.rowid
+                    WHERE doc_cards_fts MATCH ? {"AND " + scope if scope else ""}
+                    ORDER BY score LIMIT ?
+                    """,
+                    (match, *params, int(limit)),
+                ).fetchall()
+        entries: dict[str, dict[str, Any]] = {}
+        for rows in (dense_rows, sparse_rows):
+            for rank, (doc_id, doc_type, subject, summary, search_text, _) in enumerate(rows, start=1):
+                entry = entries.setdefault(
+                    doc_id,
+                    {
+                        "doc_id": doc_id,
+                        "doc_type": doc_type,
+                        "subject": subject,
+                        "summary": summary,
+                        "text": search_text,
+                        "score": 0.0,
+                    },
+                )
+                entry["score"] += 1.0 / (self.settings.rrf_k + rank)
+        return sorted(entries.values(), key=lambda item: item["score"], reverse=True)[: int(limit)]
 
     def renormalize_doc_cards(self, normalize: Callable[[str], str]) -> int:
         """Re-map stored labels after the type vocabulary changed (no model call)."""

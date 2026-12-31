@@ -216,19 +216,6 @@ class Settings(BaseSettings):
     # and adds history_prior_boost to their passages' rerank scores.
     history_prior: bool = True
     history_prior_boost: float = 0.05
-    # ---- Questions in everyday words, documents in their own (evaluation/recall_wording_v1/REPORT.md);
-    # each on or off on its own.
-    # * wording_expansion: a question about money or applying ("能给多少补贴", "几号截止申报") is also
-    #   searched with the words papers use for it (资助 / 奖励 / 扶持 / 经费 / 支持强度 …, a small table
-    #   in retrieval/wording.py; no model call). The first wording_top new candidates of that
-    #   search (its best wording_search_top) join the pool; the reranker scores them against the
-    #   question as asked.
-    wording_expansion: bool = True
-    wording_search_top: int = 40
-    wording_top: int = 20
-    #   wording_rescore: the pool of such a question is also scored against the expanded question
-    #   (one more rerank request, in parallel) and a passage keeps the better of its two scores.
-    wording_rescore: bool = True
     # * candidate_per_document: before reranking, at most this many candidates from one file
     #   while other files have any (0: no cap). Only a pool that some file crowds is touched: the
     #   search then goes four times deeper and the freed places go to other files' passages.
@@ -288,10 +275,6 @@ class Settings(BaseSettings):
     #   programmes), not pointing at one place, person, title, code, file or record
     #   ("哪些企业能申请创新补贴", "创新项目补贴有多少", "有什么补贴可以申请").
     survey_wide: bool = True
-    # * survey_topic_related: a survey topic also brings the programme words under it that do not
-    #   use its word (survey.RELATED_TOPICS: 创新 -> 技术攻关, 技术改造 -> 绿色制造 …), each searched
-    #   and scored as one more topic.
-    survey_topic_related: bool = True
     # * survey_topic_passages: whether a file is about a topic is judged on its first this many
     #   passages (0: all survey_passages_per_file); fewer rerank tokens.
     survey_topic_passages: int = 2

@@ -153,6 +153,7 @@ class RAGSystem:
                 files=self._card_files,
                 eligible=self._card_eligible,
                 library=self.library,
+                embeddings=embeddings,
             )
             self.file_search.cards = self.doc_cards
             self.library.on_indexed = self._file_indexed

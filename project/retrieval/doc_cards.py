@@ -37,7 +37,9 @@ from typing import Any, Callable, Iterable
 logger = logging.getLogger(__name__)
 
 # Bump when the prompt or the opening changes: every card is written again.
-CARD_VERSION = 3
+# v4 (Stage 2): rich semantic card (aliases, keywords, entities, key_questions) indexed
+# into doc_cards_fts + doc_cards_vec to replace hardcoded query-time synonym tables.
+CARD_VERSION = 4
 CARD_CHARS = 900
 
 
@@ -247,30 +249,72 @@ _CARD_RULES = (
     "多人合影不是证书证件；记者写的报道（讲某篇论文、某份合同、某个通知或某个人的事迹）是新闻；"
     "只有标题、摘要和关键词的学术文章是论文。\n"
     "- 对象：文件主要关于哪个人或单位（简历写本人姓名，合同写签约双方，没有就留空）。\n"
-    "- 时间：文件自身的日期或年份（没有就留空）。\n"
+    "- 时间：文件自身的日期、年份或时间范围（没有就留空）。\n"
     "- 摘要：一句话说明内容，不超过40字。\n"
+    "- 别名：用户日常可能会怎么称呼这份资料的主题或口语同义词（数组，0到5个短词）。\n"
+    "- 关键词：核心概念或专业术语（数组，3到8个词）。\n"
+    "- 实体：重要人名、机构、地点、产品、项目或编号（数组，0到8个）。\n"
+    "- 常见问题：用户想找这份资料时会问的自然问题（数组，2到4个短问句）。\n"
 )
 
 CARD_PROMPT = (
-    "你是文件归档助手。根据文件名和文件开头的内容判断这是一份什么文件，只输出一行 JSON，不要解释：\n"
-    '{{"类型": "", "对象": "", "时间": "", "摘要": ""}}\n'
+    "你是文件归档助手。根据文件名和文件开头的内容提取语义文档卡，只输出一行 JSON，不要解释：\n"
+    '{{"类型": "", "对象": "", "时间": "", "摘要": "", "别名": [], "关键词": [], "实体": [], "常见问题": []}}\n'
     + _CARD_RULES.replace("{", "{{").replace("}", "}}") +
     "\n文件名：{name}\n开头内容：{text}"
 )
 
-# Several files in one call (settings.doc_card_batch > 1): the instructions above are about 530
-# of a card's 810 tokens, so files sharing them cost about a third less; but Qwen3-8B then got
-# the type right less often (0.70 to 0.75 against 0.89, evaluation/doc_cards_after_import), so
-# the default stays one file per call. Same rules and fields, same input hash as a card asked alone.
+# Several files in one call (settings.doc_card_batch > 1): the instructions above are shared
+# across files, reducing token cost per file; default stays one file per call for small models.
 CARD_BATCH_PROMPT = (
-    "你是文件归档助手。下面有 {count} 份文件，每份给出文件名和开头的内容。逐份判断它是一份什么文件，"
+    "你是文件归档助手。下面有 {count} 份文件，每份给出文件名和开头的内容。逐份提取语义文档卡，"
     "按编号顺序每份输出一行 JSON，共 {count} 行，不要解释：\n"
-    '{{"编号": 1, "类型": "", "对象": "", "时间": "", "摘要": ""}}\n'
+    '{{"编号": 1, "类型": "", "对象": "", "时间": "", "摘要": "", "别名": [], "关键词": [], "实体": [], "常见问题": []}}\n'
     + _CARD_RULES.replace("{", "{{").replace("}", "}}") +
     "- 每份文件单独判断，不要把别的文件的内容算进来。\n\n"
     "{files}"
 )
 CARD_BATCH_FILE = "【文件 {number}】\n文件名：{name}\n开头内容：{text}\n\n"
+
+
+def _normalize_list(value: Any, *, max_items: int = 8, item_limit: int = 60) -> list[str]:
+    """Normalize a list (or delimited string) of semantic card items, deduped in order."""
+    if value in (None, ""):
+        return []
+    if isinstance(value, str):
+        raw_items = re.split(r"[,，、;；\n]+", value)
+    elif isinstance(value, (list, tuple)):
+        raw_items = [str(item) for item in value if item not in (None, "")]
+    else:
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in raw_items:
+        item = re.sub(r"\s+", " ", str(raw)).strip()[:item_limit]
+        key = item.lower()
+        if item and key not in seen:
+            seen.add(key)
+            out.append(item)
+            if len(out) >= max_items:
+                break
+    return out
+
+
+def card_search_text(name: str, card: dict[str, Any]) -> str:
+    """Render a document card into searchable semantic text for doc-level FTS5 + dense indexing."""
+    parts: list[str] = []
+    stem = Path(str(name or "")).stem.strip()
+    if stem:
+        parts.append(stem)
+    for key in ("doc_type", "label", "subject", "period", "summary"):
+        val = str(card.get(key) or "").strip()
+        if val and val not in parts:
+            parts.append(val)
+    for key in ("aliases", "keywords", "entities", "key_questions"):
+        items = _normalize_list(card.get(key), max_items=12, item_limit=80)
+        if items:
+            parts.append(" ".join(items))
+    return "\n".join(parts)
 
 
 def opening_text(parsed: dict[str, Any], limit: int = CARD_CHARS) -> str:
@@ -283,8 +327,8 @@ def card_input_hash(name: str, opening: str, model: str = "") -> str:
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 
-def parse_card(raw: str) -> dict[str, str]:
-    """The model's one line of JSON, tolerant of fences and extra text."""
+def parse_card(raw: str) -> dict[str, Any]:
+    """The model's one line of JSON, tolerant of fences, extra text, and v3/v4 schemas."""
     raw = re.sub(r"<think>.*?</think>", "", str(raw or ""), flags=re.S).strip()
     start, end = raw.find("{"), raw.rfind("}")
     if start < 0 or end <= start:
@@ -309,14 +353,24 @@ def parse_card(raw: str) -> dict[str, str]:
                 return re.sub(r"\s+", " ", str(value)).strip()[:limit]
         return ""
 
+    def list_field(*keys: str, max_items: int = 8, item_limit: int = 60) -> list[str]:
+        for key in keys:
+            if key in data and data.get(key) not in (None, ""):
+                return _normalize_list(data.get(key), max_items=max_items, item_limit=item_limit)
+        return []
+
     label = field("类型", "type")
     label = re.sub(r"^其[他它]\s*[:：]\s*", "其他：", label)
     return {
         "label": label,
         "doc_type": normalize_type(label),
         "subject": field("对象", "subject"),
-        "period": field("时间", "time", limit=30),
+        "period": field("时间", "time", "time_span", limit=30),
         "summary": field("摘要", "summary", limit=80),
+        "aliases": list_field("别名", "aliases", max_items=5, item_limit=40),
+        "keywords": list_field("关键词", "keywords", max_items=8, item_limit=40),
+        "entities": list_field("实体", "entities", max_items=8, item_limit=50),
+        "key_questions": list_field("常见问题", "key_questions", "questions", max_items=4, item_limit=80),
     }
 
 
@@ -361,6 +415,10 @@ def file_card(name: str, card: dict[str, Any] | None) -> dict[str, Any] | None:
         "subject": str(card.get("subject") or ""),
         "period": str(card.get("period") or ""),
         "summary": str(card.get("summary") or ""),
+        "aliases": _normalize_list(card.get("aliases"), max_items=5, item_limit=40),
+        "keywords": _normalize_list(card.get("keywords"), max_items=8, item_limit=40),
+        "entities": _normalize_list(card.get("entities"), max_items=8, item_limit=50),
+        "key_questions": _normalize_list(card.get("key_questions"), max_items=4, item_limit=80),
         "has_card": bool(card),
         # The name decided the type (no card yet, or the card said another type).
         "by_name": bool(by_name) and by_name != model_type,
@@ -396,8 +454,8 @@ IDLE_GAP_SHARE = 1 / 3
 # opening about 0.45 a character (evaluation/doc_cards_after_import).
 _FIXED_TOKENS = 530
 _TOKENS_PER_CHAR = 0.45
-# Reply room per file in a batch (a card is 45 to 60 tokens).
-_BATCH_REPLY_TOKENS = 100
+# Reply room per file in a batch (v4 semantic card is ~120-200 tokens).
+_BATCH_REPLY_TOKENS = 240
 
 
 def estimated_tokens(openings: list[str]) -> int:
@@ -439,10 +497,12 @@ class DocCardBuilder:
         library=None,
         batch: int | None = None,
         clock: Callable[[], float] = time.monotonic,
+        embeddings=None,
     ):
         self.store = store
         self.settings = settings
         self.chat_model = chat_model
+        self.embeddings = embeddings
         # doc_id -> name of every file that may have a card (indexed, not name-only).
         self.files = files or (lambda: {})
         # doc_id -> its current name, or None when it may not have a card (any more).
@@ -638,8 +698,9 @@ class DocCardBuilder:
         self.stats["tokens"] += tokens
         share = round(tokens / len(todo))
         created = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        ready: list[tuple[str, str, str, dict[str, Any], str]] = []
         outcomes: dict[str, str] = {}
-        for (doc_id, _, _, digest), card in zip(todo, cards):
+        for (doc_id, name, _, digest), card in zip(todo, cards):
             if card is None:
                 # Left out of a batch reply: asked on its own next time.
                 self._alone.add(doc_id)
@@ -651,8 +712,38 @@ class DocCardBuilder:
                 self.store.delete_doc_card(doc_id)
                 outcomes[doc_id] = "skipped"
                 continue
-            self.store.upsert_doc_card(doc_id, {**card, "input_hash": digest, "version": CARD_VERSION,
-                                                "tokens": share, "model": self.model_name, "created_at": created})
+            search_text = card_search_text(name, card)
+            ready.append((doc_id, name, digest, card, search_text))
+
+        vectors: list[list[float] | None] = [None] * len(ready)
+        if ready and self.embeddings is not None:
+            texts = [item[4] for item in ready]
+            try:
+                if hasattr(self.embeddings, "embed_documents"):
+                    vectors = list(self.embeddings.embed_documents(texts))
+                elif hasattr(self.embeddings, "embed_query"):
+                    vectors = [self.embeddings.embed_query(t) for t in texts]
+            except Exception as exc:
+                logger.warning("Doc card embedding failed; keeping FTS-only card index: %s", exc)
+                vectors = [None] * len(ready)
+
+        for (doc_id, _, digest, card, search_text), vector in zip(ready, vectors):
+            payload = {
+                **card,
+                "search_text": search_text,
+                "input_hash": digest,
+                "version": CARD_VERSION,
+                "tokens": share,
+                "model": self.model_name,
+                "created_at": created,
+            }
+            if vector is not None:
+                try:
+                    self.store.upsert_doc_card(doc_id, payload, vector=vector)
+                except TypeError:
+                    self.store.upsert_doc_card(doc_id, payload)
+            else:
+                self.store.upsert_doc_card(doc_id, payload)
             outcomes[doc_id] = "built"
         return outcomes
 
@@ -677,7 +768,10 @@ class DocCardBuilder:
             # A reply that is not JSON is kept as "unknown type", not asked again until the
             # file changes: the same input would most likely get the same reply.
             logger.info("Doc card reply unreadable for %s: %s", name, exc)
-            return {"label": "", "doc_type": "", "subject": "", "period": "", "summary": ""}, tokens
+            return {
+                "label": "", "doc_type": "", "subject": "", "period": "", "summary": "",
+                "aliases": [], "keywords": [], "entities": [], "key_questions": [],
+            }, tokens
 
     def _invoke(self, prompt: str, max_tokens: int | None = None):
         from langchain_core.messages import HumanMessage

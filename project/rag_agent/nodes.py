@@ -160,16 +160,10 @@ class AgentNodes(DocumentNodes):
             plan = plan.model_copy(update={"intent": "knowledge"})
         survey = bool(getattr(self.settings, "survey_route", False))
         wide = bool(getattr(self.settings, "survey_wide", False))
-        places = frozenset()
-        if survey and wide and hasattr(self.retriever, "survey_places"):
-            try:
-                places = self.retriever.survey_places()
-            except Exception as exc:  # the library list is a hint; the question is answered anyway
-                logger.warning("Library places unavailable: %s", exc)
-        profile = classify_question(question, survey, wide, places)
+        profile = classify_question(question, survey, wide)
         if profile == "fact" and plan.rewritten_query != question:
             # "展开讲讲" is classified by what it expands into.
-            profile = classify_question(plan.rewritten_query, survey, wide, places)
+            profile = classify_question(plan.rewritten_query, survey, wide)
         return {
             "question": question,
             "temporal": temporal,

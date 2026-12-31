@@ -104,9 +104,9 @@ class Embeddings:
 
 def test_the_retriever_goes_files_first_only_when_switched_on():
     question = "一般的创新项目申报能给多少补贴？"
-    settings = Settings(wording_expansion=False, survey_file_first=True, survey_files=3, survey_file_candidates=6,
+    settings = Settings(survey_file_first=True, survey_files=3, survey_file_candidates=6,
                         survey_passages_per_file=2, survey_question_files=0, survey_excerpt_scoring=False,
-                        survey_answering_files=False, survey_excerpts=False, survey_topic_related=False,
+                        survey_answering_files=False, survey_excerpts=False,
                         survey_topic_passages=0)
     store, reranker = FilesStore(), FilesReranker()
     kept = HybridRetriever(store, Embeddings(), reranker, settings).retrieve(question, **retrieval_limits("survey"))
@@ -118,7 +118,7 @@ def test_the_retriever_goes_files_first_only_when_switched_on():
     assert trace["route"] == "files" and trace["topics"] == ["创新"]
     # Off: the round-one survey path (one pool for the whole question).
     store = FilesStore()
-    HybridRetriever(store, Embeddings(), FilesReranker(), Settings(wording_expansion=False, survey_file_first=False)).retrieve(
+    HybridRetriever(store, Embeddings(), FilesReranker(), Settings(survey_file_first=False)).retrieve(
         question, **retrieval_limits("survey"))
     assert store.searches[0][0] == question and multipart.last_trace().survey.get("route") is None
 
@@ -130,7 +130,7 @@ def test_a_failed_topic_scoring_falls_back_to_the_usual_survey_path():
                 raise RuntimeError("boom")
             return super().rerank(query, documents, top_n)
 
-    settings = Settings(wording_expansion=False, survey_file_first=True)
+    settings = Settings(survey_file_first=True)
     kept = HybridRetriever(FilesStore(), Embeddings(), Failing(), settings).retrieve(
         "一般的创新项目申报能给多少补贴？", **retrieval_limits("survey"))
     assert kept and multipart.last_trace().survey.get("route") is None
@@ -176,11 +176,11 @@ def test_no_answering_sentence_no_excerpt():
 
 def test_the_retriever_cuts_survey_passages_only_with_the_switch():
     question = "一般的创新项目申报能给多少补贴？"
-    on = Settings(wording_expansion=False, survey_file_first=True, survey_excerpts=True, survey_files=3,
+    on = Settings(survey_file_first=True, survey_excerpts=True, survey_files=3,
                   survey_excerpt_scoring=False, survey_question_files=0)
     kept = HybridRetriever(FilesStore(), Embeddings(), FilesReranker(), on).retrieve(question, **retrieval_limits("survey"))
     assert kept[0].text == "四、支持强度 单个项目资助资金不超过6万元"  # a heading and its text on one line
-    off = Settings(wording_expansion=False, survey_file_first=True, survey_excerpts=False, survey_files=3,
+    off = Settings(survey_file_first=True, survey_excerpts=False, survey_files=3,
                    survey_excerpt_scoring=False, survey_question_files=0)
     assert HybridRetriever(FilesStore(), Embeddings(), FilesReranker(), off).retrieve(
         question, **retrieval_limits("survey"))[0].text == POOL[1].text

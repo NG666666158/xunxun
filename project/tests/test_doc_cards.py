@@ -105,8 +105,10 @@ def test_planner_topic_can_name_the_type_the_rules_missed():
 
 def test_card_replies_are_parsed_tolerantly():
     card = parse_card('```json\n{"类型": "个人简历", "对象": "李明远", "时间": "2025", "摘要": "求职 Agent 开发"}\n```')
-    assert card == {"label": "个人简历", "doc_type": "简历", "subject": "李明远", "period": "2025",
-                    "summary": "求职 Agent 开发"}
+    assert card == {
+        "label": "个人简历", "doc_type": "简历", "subject": "李明远", "period": "2025",
+        "summary": "求职 Agent 开发", "aliases": [], "keywords": [], "entities": [], "key_questions": [],
+    }
     assert parse_card('好的：{"类型": "其它: 海报"}')["label"] == "其他：海报"
     with pytest.raises(ValueError):
         parse_card("这是一份简历")
@@ -491,6 +493,7 @@ def test_the_library_page_shows_the_type_search_uses():
     # The model's own words are kept when they say more than the type.
     assert file_card("政策.pdf", {"doc_type": "", "label": "政策集合"}) | {} == {
         "type": "其他", "label": "政策集合", "subject": "", "period": "", "summary": "",
+        "aliases": [], "keywords": [], "entities": [], "key_questions": [],
         "has_card": True, "by_name": False, "card_type": ""}
     # No card yet: the name alone, or nothing.
     assert file_card("01 申报书.pdf", None)["type"] == "申报书"

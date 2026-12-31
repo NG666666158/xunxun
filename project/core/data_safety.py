@@ -175,7 +175,10 @@ def scrub_database(
                             if table in tables:
                                 conn.execute(f"DELETE FROM {table} WHERE rowid = ?", (rowid,))
                 if "doc_cards" in tables:
-                    conn.execute("DELETE FROM doc_cards WHERE doc_id = ?", (doc_id,))
+                    for (rowid,) in conn.execute("SELECT rowid FROM doc_cards WHERE doc_id = ?", (doc_id,)).fetchall():
+                        for table in ("doc_cards_vec", "doc_cards_fts", "doc_cards"):
+                            if table in tables:
+                                conn.execute(f"DELETE FROM {table} WHERE rowid = ?", (rowid,))
                 for table in ("suggestion_pool", "suggestion_files"):
                     if table in tables:
                         conn.execute(f"DELETE FROM {table} WHERE file_id = ?", (doc_id,))
@@ -207,7 +210,7 @@ def scrub_database(
         except BaseException:
             conn.execute("ROLLBACK")
             raise
-        for table in ("chunks_fts", "file_entries_fts"):
+        for table in ("chunks_fts", "file_entries_fts", "doc_cards_fts"):
             if table in tables:
                 conn.execute(f"INSERT INTO {table}({table}) VALUES('optimize')")
         conn.execute("VACUUM")

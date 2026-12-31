@@ -26,9 +26,7 @@ alone (``survey_topics``) finds and judges the files, the question picks each fi
 
 Round three (evaluation/survey_recall_v3/REPORT.md): with ``wide`` a question needs no
 generality word when it asks about programmes (补贴 / 资助 / 扶持 … with an amount, time, who
-or which) and points at no one thing (``_wide_survey``; the library's own place names count,
-``place_names``); a topic also searches the programmes under it (``RELATED_TOPICS``), whose
-files must be named like papers that state rules and never decide "no evidence".
+or which) and points at no one thing (``_wide_survey``).
 """
 
 from __future__ import annotations
@@ -98,7 +96,6 @@ _ONE_THING = re.compile(
 )
 # Name tags that mean a place, person or organisation (jieba); "nz" also tags 申报 / 盖章.
 _ONE_NAME_TAGS = frozenset({"ns", "nr", "nt", "nrt", "nrfg"})
-_NOT_NAMES = frozenset({"博士后", "盖章", "人才", "高新"})
 _PLACE_TAGS = frozenset({"ns", "nt"})
 
 
@@ -108,32 +105,12 @@ def _names_one(text: str, tags: frozenset[str] = _ONE_NAME_TAGS) -> bool:
     _segmenter()
     import jieba.posseg as posseg
 
-    return any(pair.flag in tags and len(pair.word) >= 2 and pair.word not in _NOT_NAMES for pair in posseg.cut(text))
+    return any(pair.flag in tags and len(pair.word) >= 2 for pair in posseg.cut(text))
 
 
-# A place a file of the library is named after ("青屿市…指南" -> 青屿, 青屿市): jieba does not
-# know every town, and a question naming one asks about that place's programme.
-_PLACE = re.compile(r"^(?:关于)?(?:\d{4}年度?)?(?:关于)?(?!关于)([一-鿿]{2,5}?)(自治区|新区|省|市|县|区|州|镇|乡)(?![场域级内外民政委属直])")
-# Kinds of zones and words that end in 市 / 区 without being a place ("高新区", "人才市场").
-_NOT_PLACES = frozenset("高新 开发 经济 自贸 示范 产业 工业 科技 人才 全 本 各 我 城 市 园区 景区 社区 校区 商业 保税 综合".split())
-
-
-def place_names(sources) -> frozenset[str]:
-    """The places the library's file names start with (``_PLACE``)."""
-    places: set[str] = set()
-    for source in sources:
-        stem = re.split(r"[\/]", str(source or ""))[-1].rsplit(".", 1)[0]
-        match = _PLACE.match(stem)
-        if match and match.group(1) not in _NOT_PLACES:
-            places.update({match.group(1), match.group(1) + match.group(2)})
-    return frozenset(places)
-
-
-def _wide_survey(text: str, places: frozenset[str] = frozenset()) -> "Survey | None":
+def _wide_survey(text: str) -> "Survey | None":
     programme = _PROGRAMME.search(text)
     if not programme or _ONE_THING.search(text) or _CODE.search(text) or _names_one(text):
-        return None
-    if any(place in text for place in places):
         return None
     listed = _LIST_ASK.search(text)
     ask = ("amount" if _AMOUNT_ASK.search(text) else "time" if _TIME_ASK.search(text)
@@ -151,30 +128,27 @@ class Survey:
     cue: str  # the wording that made it a survey question
 
 
-def survey_question(question: str, wide: bool = False, places: frozenset[str] = frozenset()) -> Survey | None:
+def survey_question(question: str, wide: bool = False) -> Survey | None:
     """The question asks for what several files say (see the module text), else None.
-    ``wide`` (survey_wide): also without a generality / "each" word (``_wide_survey``), unless
-    it names one of ``places`` (``place_names`` of the library)."""
+    ``wide`` (survey_wide): also without a generality / "each" word (``_wide_survey``)."""
     text = (question or "").strip()
     if not text or len(text) > MAX_CHARS or _TITLE.search(text):
         return None
     if not ASK_ZH.search(text):
-        return _wide_survey(text, places) if wide and _LIST_ASK.search(text) else None
+        return _wide_survey(text) if wide and _LIST_ASK.search(text) else None
     general = _GENERAL.search(text)
     each = None if general else _EACH.search(text)
     if not general and not each:
-        return _wide_survey(text, places) if wide else None
+        return _wide_survey(text) if wide else None
     ask = "amount" if _AMOUNT_ASK.search(text) else "time" if _TIME_ASK.search(text) else "who" if _WHO_ASK.search(text) else ""
-    # Wide, about a programme: only a place or an organisation (jieba, or a place of the library)
-    # names one thing; jieba also tags "马拉松赛" as a person and 申报 as another name.
     if wide and _PROGRAMME.search(text):
-        named = _names_one(text, _PLACE_TAGS) or any(place in text for place in places)
+        named = _names_one(text, _PLACE_TAGS)
     else:
         named = _has_name(text)
     if each and (not ask or _CODE.search(text) or named):
         # A plain list ("纪念币有哪些"), one identified thing, or named things ("广东省和河南省…"):
         # the usual, multi-part and comparison paths. Wide: "外贸企业有哪些补贴" lists programmes.
-        return _wide_survey(text, places) if wide and not ask else None
+        return _wide_survey(text) if wide and not ask else None
     return Survey(ask, (general or each).group(0))
 
 
@@ -453,49 +427,3 @@ def excerpt(text: str, ask: str, limit: int = EXCERPT_CHARS) -> str | None:
     if not picked:
         return None
     return "\n".join(([head] if head else []) + picked)
-
-
-# ---------------------------------------------------------------- related programme words (survey_topic_related)
-# Programmes that belong to a topic without using its word: a guide on 技术攻关 is an innovation
-# programme, a green-manufacturing plan a technical-upgrade one. Written from how policy papers
-# are named in general (not from the evaluation library's files); each entry is a topic word ->
-# the words of programmes under it. A related word is searched and scored as one more topic.
-RELATED_TOPICS: dict[str, tuple[str, ...]] = {
-    "创新": ("技术 攻关", "成果 转化", "研发"),
-    "科技": ("技术 攻关", "研发", "成果 转化"),
-    "技术改造": ("技改", "智能化 改造", "绿色 制造", "设备 更新"),
-    "技改": ("技术改造", "智能化 改造", "绿色 制造", "设备 更新"),
-    "设备": ("首台 套", "装备", "设备 更新"),
-    "人才": ("人才 引进", "博士后", "高层次 人才", "技能 人才"),
-    "培训": ("职业 技能", "学徒", "技能 提升"),
-    "技能": ("职业 技能", "学徒", "技能 提升"),
-    "知识产权": ("专利", "商标", "地理 标志"),
-    "专利": ("知识产权",),
-    "商标": ("知识产权", "品牌"),
-    "创业": ("初创", "孵化", "创业 担保 贷款"),
-    "外贸": ("参展", "会展", "跨境 电商", "出口"),
-    "市场": ("参展", "会展", "跨境 电商", "出口"),
-    "会展": ("展会", "参展"),
-    "展会": ("会展", "参展"),
-    "研发": ("研究 开发", "高新 技术 企业", "科技型 中小企业"),
-    "高新": ("高新 技术 企业", "研发"),
-    "实验室": ("工程 技术 研究 中心", "研发 平台", "产学研"),
-    "平台": ("实验室", "众创 空间", "孵化器", "产学研"),
-    "众创": ("孵化器", "众创 空间"),
-}
-MAX_RELATED = 3
-
-
-def related_topics(topics: list[str]) -> list[str]:
-    """Programme words related to the question's topics (``RELATED_TOPICS``) that the question
-    does not already say, at most MAX_RELATED, in the table's order."""
-    said = "".join(topics).replace(" ", "")
-    out: list[str] = []
-    for topic in topics:
-        for word in topic.split():
-            # A table word inside the topic word counts too ("开拓市场" -> 市场).
-            keys = [word] if word in RELATED_TOPICS else [key for key in RELATED_TOPICS if len(key) >= 2 and key in word]
-            for related in (r for key in keys for r in RELATED_TOPICS[key]):
-                if related.replace(" ", "") not in said and related not in out:
-                    out.append(related)
-    return out[:MAX_RELATED]
