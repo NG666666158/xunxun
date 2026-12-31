@@ -97,8 +97,18 @@ def settings(data_dir: Path | None = None, **overrides: Any):
     from config import Settings
 
     env = Settings()
+    api_key = env.siliconflow_api_key
+    if not api_key or api_key.startswith("sk-your-"):
+        try:
+            import keyring
+
+            stored = keyring.get_password("EnterpriseKnowledgeBase", "siliconflow_api_key") or ""
+            if stored.strip():
+                api_key = stored.strip()
+        except Exception:
+            pass
     values: dict[str, Any] = {
-        "siliconflow_api_key": env.siliconflow_api_key,
+        "siliconflow_api_key": api_key,
         "siliconflow_base_url": env.siliconflow_base_url,
         **MODELS,
     }

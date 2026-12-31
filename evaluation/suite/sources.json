@@ -68,5 +68,87 @@
       {"host": "github", "repo": "chen700564/RGB", "revision": "65ec39e40e7dc9abb50e9bf1b4f32be3f6f16615",
        "path": "LICENSE.txt", "save_as": "LICENSE.txt"}
     ]
+  },
+  "ood_cmedqa": {
+    "tier": "ood",
+    "homepage": "https://huggingface.co/datasets/C-MTEB/CmedqaRetrieval",
+    "upstream": "CmedqaRetrieval (C-MTEB): Chinese colloquial medical Q&A passage retrieval (OOD blind set)",
+    "license": "research use (C-MTEB / cMedQA2); downloaded locally, never committed",
+    "files": [
+      {"host": "hf", "repo": "C-MTEB/CmedqaRetrieval", "revision": "cd540c506dae1cf9e9a59c3e06f42030d54e7301",
+       "path": "data/corpus-00000-of-00001-a3949861f65a3226.parquet", "save_as": "corpus.parquet",
+       "size": 60791899, "sha256": "15191de1c0568805e536d5eb4f4233e105b819390ae816d88d42102f89b5261a"},
+      {"host": "hf", "repo": "C-MTEB/CmedqaRetrieval", "revision": "cd540c506dae1cf9e9a59c3e06f42030d54e7301",
+       "path": "data/queries-00000-of-00001-daeedab899d3c839.parquet", "save_as": "queries.parquet",
+       "size": 527508, "sha256": "ffa5d51ae6fed9de058fca0842cdb30d7c7e3a252e8ccb868c9c2710a06c3f4c"},
+      {"host": "hf", "repo": "C-MTEB/CmedqaRetrieval-qrels", "revision": "279d737f36c731c8ff6e2b055f31fe02216fa23d",
+       "path": "data/dev-00000-of-00001-57fb84a4aceaa695.parquet", "save_as": "qrels.parquet",
+       "size": 404005, "sha256": "4d104c611091a9d366c4b279a92a6849565529761253cd91003af99e0608d387"}
+    ]
+  },
+  "ood_ecom": {
+    "tier": "ood",
+    "homepage": "https://huggingface.co/datasets/C-MTEB/EcomRetrieval",
+    "upstream": "EcomRetrieval (C-MTEB): Chinese e-commerce product & attribute retrieval (OOD blind set)",
+    "license": "research use (C-MTEB / Multi-CPR); downloaded locally, never committed",
+    "files": [
+      {"host": "hf", "repo": "C-MTEB/EcomRetrieval", "revision": "687de13dc7294d6fd9be10c6945f9e8fec8166b9",
+       "path": "data/corpus-00000-of-00001-7f0e87850b5c9454.parquet", "save_as": "corpus.parquet",
+       "size": 8421575, "sha256": "ad50bc86e74f45ac57ad5b2f475e564a6baef4b286d0af803ac673e26ba0e059"},
+      {"host": "hf", "repo": "C-MTEB/EcomRetrieval", "revision": "687de13dc7294d6fd9be10c6945f9e8fec8166b9",
+       "path": "data/queries-00000-of-00001-46d6d2b2f0ad8826.parquet", "save_as": "queries.parquet",
+       "size": 26880, "sha256": "ddf99eba426a21182755979e5c8f3b0afe93808096437779a7ab2d6a316df686"},
+      {"host": "hf", "repo": "C-MTEB/EcomRetrieval-qrels", "revision": "39c90699b034ec22ac45b3abf5b0bbb5ffd421f9",
+       "path": "data/dev-00000-of-00001-42566aaf5580f662.parquet", "save_as": "qrels.parquet",
+       "size": 14540, "sha256": "189c199c2a3c615f8ec476549039e00f8e49f18905ede786d4003237d71d2933"}
+    ]
+  },
+  "ood_ragbench": {
+    "tier": "ood",
+    "homepage": "https://huggingface.co/datasets/rungalileo/ragbench",
+    "upstream": "RAGBench (Galileo 2024): test splits of cuad (legal contracts), techqa (IT support), and finqa (financial reports) with TRACe grounding annotations (OOD blind set)",
+    "license": "CC BY 4.0 (subset-specific terms apply); downloaded locally, never committed",
+    "files": [
+      {"host": "hf", "repo": "rungalileo/ragbench", "revision": "97808f3e5fd16ede40bbff6c2949af8139b2eb7b",
+       "path": "cuad/test-00000-of-00001.parquet", "save_as": "cuad_test.parquet",
+       "size": 12776734, "sha256": "37c52fd2b9282b572289c2d42f66fd2fce2b7cf187fe8b3c22f2e90c4b866545"},
+      {"host": "hf", "repo": "rungalileo/ragbench", "revision": "97808f3e5fd16ede40bbff6c2949af8139b2eb7b",
+       "path": "techqa/test-00000-of-00001.parquet", "save_as": "techqa_test.parquet",
+       "size": 5348997, "sha256": "426f360d12b5d3589b66293c3417d3686a9d69eba3e82938e93d3e1545681264"},
+      {"host": "hf", "repo": "rungalileo/ragbench", "revision": "97808f3e5fd16ede40bbff6c2949af8139b2eb7b",
+       "path": "finqa/test-00000-of-00001.parquet", "save_as": "finqa_test.parquet",
+       "size": 8936570, "sha256": "b55bd373741fbe65933191690267421183f898c8253f5db2a4a4703360ecf94d"}
+    ]
+  },
+  "ood_musique": {
+    "tier": "ood",
+    "homepage": "https://huggingface.co/datasets/bdsaglam/musique",
+    "upstream": "MuSiQue-Full v1.0 dev (Trivedi et al., TACL 2022): 2-4 hop multi-document QA with native near-miss unanswerable questions (OOD blind set)",
+    "license": "CC BY 4.0; downloaded locally, never committed",
+    "files": [
+      {"host": "hf", "repo": "bdsaglam/musique", "revision": "22873a405dd809893b22ada0b499299fb612d2df",
+       "path": "musique_full_v1.0_dev.jsonl", "save_as": "musique_full_v1.0_dev.jsonl",
+       "size": 59422562, "sha256": "8cab31d56a3a1c4ef491b205a8dab3f1ac9c66e472098c6cf1de4e20294f7a4a"}
+    ]
+  },
+  "ood_scifact": {
+    "tier": "ood",
+    "homepage": "https://huggingface.co/datasets/BeIR/scifact",
+    "upstream": "BEIR SciFact (Wadden et al., EMNLP 2020): scientific abstract retrieval & claim verification (OOD blind set)",
+    "license": "CC BY-NC 2.0 (SciFact); downloaded locally, never committed",
+    "files": [
+      {"host": "hf", "repo": "BeIR/scifact", "revision": "b3b5335604bf5ee3c4447671af975ea25143d4f5",
+       "path": "corpus/corpus-00000-of-00001.parquet", "save_as": "corpus.parquet",
+       "size": 4469916, "sha256": "243324b35f03d82bd6d98a5f575966876e86cad7ce16e5333a35b1b793dc4f45"},
+      {"host": "hf", "repo": "BeIR/scifact", "revision": "b3b5335604bf5ee3c4447671af975ea25143d4f5",
+       "path": "queries/queries-00000-of-00001.parquet", "save_as": "queries.parquet",
+       "size": 64982, "sha256": "1c37956c5dc8b810b60302323c24d1a9e79e26411ba8f5ad9d0888642e2a9034"},
+      {"host": "hf", "repo": "BeIR/scifact-qrels", "revision": "2938d17dc3b09882fdb8c12bbbe2e2dc0e75a029",
+       "path": "test.tsv", "save_as": "test.tsv",
+       "size": 5389, "git_sha1": "c62f58c75f10c0cee23483b7269bff2902ae4080"},
+      {"host": "hf", "repo": "BeIR/scifact-qrels", "revision": "2938d17dc3b09882fdb8c12bbbe2e2dc0e75a029",
+       "path": "train.tsv", "save_as": "train.tsv",
+       "size": 14502, "git_sha1": "3d7882aacef0cbe3befa238357e4bb165165d8ba"}
+    ]
   }
 }
