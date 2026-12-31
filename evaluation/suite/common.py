@@ -40,9 +40,7 @@ RETRIEVAL_FIELDS = (
     "dense_top_k", "sparse_top_k", "fusion_top_k", "candidate_auto_scale", "candidate_pool_max",
     "rerank_top_k", "rerank_min_keep", "rerank_min_score", "rerank_relative_score",
     "rerank_per_document", "rerank_doc_decay", "rerank_no_evidence_below", "rrf_k", "context_token_budget", "embedding_dimension",
-    "part_retrieval", "part_rerank", "part_search_top", "part_rerank_top", "part_min_score", "part_quota",
-    "multipart_doc_first", "multipart_doc_floor", "bridge_terms", "bridge_top", "neighbor_parents", "prefer_named_files",
-    "candidate_per_document",
+    "prefer_named_files", "candidate_per_document",
 )
 
 

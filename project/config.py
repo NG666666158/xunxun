@@ -187,33 +187,8 @@ class Settings(BaseSettings):
     # is kept (rerank_min_keep does not apply) and the answer says so plainly
     # (evaluation/suite_v1/REPORT.md, fix 3). 0 turns it off.
     rerank_no_evidence_below: float = 0.1
-    # Questions of several parts, answers that span documents (retrieval/multipart.py;
-    # measured in evaluation/multidoc_v1/REPORT.md). Defaults are the report's recommendation.
-    # * multipart_doc_first: for a multi-part question, the best passage of each of the first
-    #   N documents above multipart_doc_floor is kept first (no extra call).
-    # * part_retrieval "adaptive": when no kept passage mentions a part's own words, that part
-    #   is searched on its own (one more round, only then; "always" searches every part, in
-    #   parallel with the question's own search). part_rerank "whole": the part's first
-    #   part_rerank_top new candidates are scored against the question itself and join its
-    #   ranking, so the documents-first cut picks them up; "part": they are scored against the
-    #   part, and those scoring at least part_min_score are kept, part_quota per part.
-    # * bridge_terms (names / numbers / titles of the first passages searched again with BM25)
-    #   and neighbor_parents (the parents next to the best N documents' hits) measured little
-    #   gain and stay off.
-    part_retrieval: Literal["off", "always", "adaptive"] = "adaptive"
-    part_rerank: Literal["part", "whole"] = "whole"
-    part_search_top: int = 20
-    part_rerank_top: int = 6
-    part_min_score: float = 0.1
-    part_quota: int = 2
-    multipart_doc_first: int = 8
-    multipart_doc_floor: float = 0.01
-    bridge_terms: bool = False
-    bridge_top: int = 6
-    neighbor_parents: int = 0
     # A file the question names ("答辩PPT用了哪几步制备工艺", "《X》里…") answers it when it holds
-    # evidence, other files only when it does not; a multi-part question keeps the named
-    # file's best passage among the others (retrieval/naming.py).
+    # evidence, other files only when it does not (retrieval/naming.py).
     prefer_named_files: bool = True
     # A follow-up question ("那它的工艺有几步？") also searches the files the previous answer cited
     # and adds history_prior_boost to their passages' rerank scores.

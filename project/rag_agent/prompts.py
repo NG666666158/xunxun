@@ -38,7 +38,8 @@ TABLE_PLAN_PROMPT = """你把用户对 Excel 表的问题翻译成一个查询�
 4. “最多的前 N 个”用 group 或 list 配 limit；排序用 order_by 和 descending。
 """
 
-SEARCH_REWRITE_PROMPT = """初次知识库检索相关性不足。根据原问题和初次查询生成一个更适合检索的替代查询。
+SEARCH_REWRITE_PROMPT = """初次知识库检索相关性不足。根据原问题和初次查询生成一个更适合检索的替代查询（query）；
+如果问题包含多个独立子问题或多跳实体，可额外给出最多 3 条简洁的 sub_queries 分别检索（单问题时 sub_queries 留空数组）。
 保留型号、数字与限制条件；使用更直接的同义词或关键词，中英文术语可以互换（如 Agent/智能体）；不得添加原问题没有的事实。"""
 
 ANSWER_PROMPT = """你是基于用户知识库文档回答问题的助手。

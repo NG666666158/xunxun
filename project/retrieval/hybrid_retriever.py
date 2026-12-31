@@ -14,9 +14,7 @@ from core import timings
 from services.model_clients import SiliconFlowEmbeddings, SiliconFlowReranker
 from . import multipart
 from .naming import named_documents
-from .question_parts import question_parts
 from .selection import (
-    PartsPolicy,
     SelectionPolicy,
     candidate_pool_size,
     crowded,
@@ -24,7 +22,6 @@ from .selection import (
     no_evidence,
     select_diverse,
     select_hits,
-    select_parts,
     spread_documents,
 )
 from .types import ChunkStore, SearchHit
@@ -165,19 +162,13 @@ class HybridRetriever:
         relative: float | None = None,
         prefer_doc_ids: Iterable[str] | None = None,
         prefer_only: bool = False,
+        sub_queries: Sequence[str] | None = None,
     ) -> list[SearchHit]:
-        """``doc_ids`` limits the search to those documents ("ask about this file/folder").
-        ``prefer_doc_ids`` (a follow-up's previous files) are searched as well and their
-        passages get settings.history_prior_boost on their rerank score; with ``prefer_only``
-        (a follow-up that names nothing of its own, "用了哪几步制备工艺？") they answer it alone
-        when they hold evidence, like a file the question names.
+        """Unified hybrid + MMR document-decay retrieval pipeline.
 
-        After reranking, the hits that clear the score cutoffs are kept (see ``policy``),
-        at most ``max_keep`` and at most ``per_document`` from one document while others
-        qualify (``relative``: the fraction of the best score a hit needs, instead of the
-        setting); an explicit ``top_k`` keeps exactly that many instead. An empty result
-        after reranking means no evidence: even the best passage scored below
-        rerank_no_evidence_below.
+        ``sub_queries`` (optional, from LLM ``QueryPlan`` or posterior CRAG retry) are
+        embedded in the same batch, searched in parallel, and merged into the candidate
+        pool before reranking and unified MMR selection.
         """
         query = query.strip()
         if not query:
@@ -190,23 +181,20 @@ class HybridRetriever:
             return self._retrieve_comparison(query, topic, top_k, max_keep, query_vector, scope, per_document)
         settings = self.settings
         trace = multipart.start_trace()
-        parts = self._question_parts(query, mode, top_k)
-        trace.parts = parts
-        part_mode = getattr(settings, "part_retrieval", "off") if parts else "off"
-        trace.mode = part_mode
+        extras_q = [q.strip() for q in (sub_queries or ()) if q and q.strip() and q.strip() != query][:3]
+        trace.parts = extras_q
+        trace.mode = "crag_subqueries" if extras_q else "unified"
         vector = query_vector
-        part_vectors: list[list[float] | None] = [None] * len(parts)
+        sub_vectors: list[list[float] | None] = [None] * len(extras_q)
         embedding_error: Exception | None = None
-        if vector is None or part_mode == "always":
-            # The parts go in the same request as the question: no extra round trip.
-            texts = ([query] if vector is None else []) + (parts if part_mode == "always" else [])
+        if vector is None or extras_q:
+            texts = ([query] if vector is None else []) + extras_q
             try:
                 vectors = self._embed_many(texts)
                 trace.embed_texts = len(texts)
                 if vector is None:
                     vector, vectors = vectors[0], vectors[1:]
-                if part_mode == "always":
-                    part_vectors = list(vectors)
+                sub_vectors = list(vectors)
             except Exception as exc:
                 embedding_error = exc
                 logger.warning("Embedding failed; trying BM25-only retrieval: %s", exc)
@@ -221,17 +209,15 @@ class HybridRetriever:
         keep = top_k or self.policy(max_keep, relative=relative).max_keep
         candidates: list[SearchHit] = []
         hybrid_error: Exception | None = None
-        part_lists: list[list[SearchHit]] = [[] for _ in parts]
+        sub_lists: list[list[SearchHit]] = []
         card_doc_ids: list[str] = []
         use_doc_cards = mode == "hybrid_rerank" and not top_k and hasattr(self.store, "search_doc_cards")
         if vector is not None:
             spread = mode == "hybrid_rerank" and not top_k
             jobs = [lambda: self._pool(query, vector, candidate_limit, scope, spread, trace, 0)]
-            if part_mode == "always":
-                jobs += [
-                    (lambda part=part, pv=pv: self._search_hybrid(part, pv, settings.part_search_top, scope) if pv else [])
-                    for part, pv in zip(parts, part_vectors)
-                ]
+            for sq, sv in zip(extras_q, sub_vectors):
+                if sv is not None:
+                    jobs.append(lambda sq=sq, sv=sv: self._search_hybrid(sq, sv, max(12, candidate_limit // 2), scope))
             if use_doc_cards:
                 jobs.append(lambda: self.store.search_doc_cards(query, vector, limit=6, doc_ids=scope))
             results = multipart.in_parallel(jobs)
@@ -246,8 +232,7 @@ class HybridRetriever:
                 if isinstance(found_cards, list):
                     card_doc_ids = [str(item["doc_id"]) for item in found_cards if item.get("doc_id")]
             if others:
-                part_lists = [r if isinstance(r, list) else [] for r in others]
-                trace.part_pools = [[hit.id for hit in hits] for hits in part_lists]
+                sub_lists = [r if isinstance(r, list) else [] for r in others]
 
         if vector is None or hybrid_error is not None:
             with timings.stage("search"):
@@ -261,8 +246,23 @@ class HybridRetriever:
         if mode == "hybrid" or not candidates:
             return candidates[:keep]
 
-        # A file the question names ("答辩PPT用了哪几步…"): its best passages join the pool even
-        # when a similar project's file matches the topic better.
+        # Merge unique candidates from CRAG / planner sub-queries (at most 8 per sub-query).
+        if sub_lists:
+            seen = {hit.id for hit in candidates}
+            for hits in sub_lists:
+                added = 0
+                for hit in self._visible(hits):
+                    if added >= 8:
+                        break
+                    if hit.id in seen or (scope is not None and hit.doc_id not in scope):
+                        continue
+                    seen.add(hit.id)
+                    candidates.append(hit)
+                    trace.extra.append(hit.id)
+                    trace.extra_kinds[hit.id] = "sub_query"
+                    added += 1
+
+        # A file the question names ("答辩PPT用了哪几步…"): its best passages join the pool.
         named = self._named_documents(query) if scope is None and not top_k else []
         trace.named = named
         if named and vector is not None:
@@ -282,9 +282,7 @@ class HybridRetriever:
             except Exception as exc:
                 logger.warning("Search inside the previous files failed: %s", exc)
 
-        # Stage 3 generic 2-stage doc-card -> chunk bridge: documents surfaced by offline
-        # semantic doc_cards (aliases/keywords/questions) but absent from chunk RRF top-K
-        # contribute their top passages directly into the rerank pool (no domain rules).
+        # Generic 2-stage doc-card -> chunk bridge (Stage 2/3).
         if card_doc_ids and vector is not None:
             present_docs = {hit.doc_id for hit in candidates}
             missing_docs = [doc_id for doc_id in card_doc_ids if doc_id not in present_docs]
@@ -313,23 +311,8 @@ class HybridRetriever:
                 except Exception as exc:
                     logger.debug("Doc-card chunk enrichment skipped: %s", exc)
 
-        # Candidates added to the whole question's pool (scored with it, in the same request).
-        if parts:
-            candidates = candidates + self._expansions(query, candidates, part_lists, scope, trace)
-        part_jobs: list[tuple[int, list[SearchHit]]] = []
-        if part_mode == "always" and getattr(settings, "part_rerank", "part") == "part":
-            part_jobs = [(i, self._visible(hits)[: settings.part_rerank_top]) for i, hits in enumerate(part_lists)]
-            part_jobs = [(i, hits) for i, hits in part_jobs if hits]
         try:
-            # Every candidate is scored (the price is per input token either way): the
-            # cutoffs and the per-document cap need the scores below the top. Each part's
-            # few best candidates are scored against the part at the same time.
-            jobs = [lambda: self._rerank(query, candidates, trace, "whole")]
-            jobs += [(lambda i=i, hits=hits: self._rerank(parts[i], hits, trace, "part")) for i, hits in part_jobs]
-            results = multipart.in_parallel(jobs)
-            if isinstance(results[0], Exception):
-                raise results[0]
-            rankings = results[0]
+            rankings = self._rerank(query, candidates, trace, "whole")
         except Exception as exc:
             logger.warning("Reranker failed; returning RRF order: %s", exc)
             return candidates[:keep]
@@ -356,49 +339,15 @@ class HybridRetriever:
             if own and multipart.score_of(own[0]) >= settings.rerank_min_score:
                 trace.preferred_used = True
                 return select_hits(own, policy)
-        named_best: list[SearchHit] = []
         if named:
             wanted = set(named)
             own = [hit for hit in reranked if hit.doc_id in wanted]
             if own and multipart.score_of(own[0]) >= settings.rerank_min_score:
                 trace.named_used = True
-                if not (parts or question_parts(query)):
-                    # The named files answer it when they hold evidence; other files only otherwise.
+                if not extras_q:
                     return select_hits(own, policy)
-                # A question of several parts may need other files too ("Between the article
-                # X … and the report on Y …"): the named file's best passage is kept, not only it.
-                named_best = own[:1]
-        if not parts:
-            if named_best:
-                return select_parts(reranked, policy, PartsPolicy(), [named_best])
-            return select_hits(reranked, policy)
-        part_hits: list[list[SearchHit]] = [[] for _ in parts]
-        for (i, hits), result in zip(part_jobs, results[1:]):
-            if not isinstance(result, Exception):
-                part_hits[i] = self._part_best(hits, result, trace, i)
-        parts_policy = PartsPolicy(
-            doc_first=getattr(settings, "multipart_doc_first", 0),
-            doc_floor=getattr(settings, "multipart_doc_floor", 0.0),
-            part_quota=getattr(settings, "part_quota", 1),
-        )
-        kept = select_parts(reranked, policy, parts_policy, part_hits + [named_best])
-        if part_mode == "adaptive" and kept:
-            # The cheap check first: does every part have a kept passage that mentions its
-            # own words? Only the uncovered parts get one more round (search + scoring).
-            missing = multipart.uncovered_parts(parts, kept)
-            trace.uncovered = missing
-            if missing:
-                trace.triggered = True
-                if getattr(settings, "part_rerank", "part") == "whole":
-                    # The uncovered parts' new candidates are scored against the question itself
-                    # and join its ranking; the documents-first cut then picks them up.
-                    reranked = self._whole_round(query, [parts[i] for i in missing], reranked, scope, trace)
-                else:
-                    for i, hits in zip(missing, self._part_round([parts[i] for i in missing], scope, trace)):
-                        part_hits[i] = hits
-                kept = select_parts(reranked, policy, parts_policy, part_hits + [named_best])
-        trace.reserved = [hit.id for hits in part_hits for hit in hits[: parts_policy.part_quota]]
-        return kept
+                return select_hits(reranked, policy, reserved=own[:1])
+        return select_hits(reranked, policy)
 
     # Passages searched inside the named files (added to the pool before reranking).
     named_search_top = 12
@@ -432,21 +381,6 @@ class HybridRetriever:
         # A name shared by many files ("报告") says little about which one is meant.
         return named if len(named) <= 6 else []
 
-    # ---------------------------------------------------------------- several parts
-    def _question_parts(self, query: str, mode: str, top_k: int | None) -> list[str]:
-        """The parts of a multi-part question when any multi-part step is on (else [])."""
-        settings = self.settings
-        if mode != "hybrid_rerank" or top_k:
-            return []
-        if (
-            getattr(settings, "part_retrieval", "off") == "off"
-            and not getattr(settings, "multipart_doc_first", 0)
-            and not getattr(settings, "bridge_terms", False)
-            and not getattr(settings, "neighbor_parents", 0)
-        ):
-            return []
-        return question_parts(query)
-
     def _embed_many(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
@@ -459,126 +393,6 @@ class HybridRetriever:
             {"query": kind, "docs": len(hits), "tokens": multipart.estimate_tokens(query, [h.text for h in hits])}
         )
         return self.reranker.rerank(query, [hit.text for hit in hits], top_n=len(hits))
-
-    def _part_best(self, hits: list[SearchHit], rankings, trace, index: int) -> list[SearchHit]:
-        """A part's scored candidates that clear part_min_score, best first."""
-        floor = getattr(self.settings, "part_min_score", 0.1)
-        scored = sorted(((hits[item.index], item.score) for item in rankings), key=lambda pair: -pair[1])
-        while len(trace.part_scored) <= index:
-            trace.part_scored.append([])
-        trace.part_scored[index] = [(hit.id, round(score, 6)) for hit, score in scored]
-        return [multipart.with_score(hit, score, "hybrid_rrf_bge_rerank_part") for hit, score in scored if score >= floor]
-
-    def _part_search(self, parts: list[str], scope: set[str] | None, trace) -> list[list[SearchHit]]:
-        """Each of ``parts`` searched on its own: one embedding request, searches in parallel."""
-        settings = self.settings
-        try:
-            vectors = self._embed_many(parts)
-            trace.embed_texts += len(parts)
-        except Exception as exc:
-            logger.warning("Part embedding failed: %s", exc)
-            return [[] for _ in parts]
-        searches = multipart.in_parallel(
-            [(lambda part=part, v=v: self._search_hybrid(part, v, settings.part_search_top, scope)) for part, v in zip(parts, vectors)]
-        )
-        return [self._visible(r) if isinstance(r, list) else [] for r in searches]
-
-    def _whole_round(
-        self, query: str, parts: list[str], reranked: list[SearchHit], scope: set[str] | None, trace
-    ) -> list[SearchHit]:
-        """The adaptive round with part_rerank "whole": each part's first part_rerank_top new
-        candidates, scored against the question in one request, merged into its ranking."""
-        top = self.settings.part_rerank_top
-        seen = {hit.id for hit in reranked}
-        extra: list[SearchHit] = []
-        for hits in self._part_search(parts, scope, trace):
-            trace.part_pools.append([hit.id for hit in hits])
-            new = [hit for hit in hits if hit.id not in seen][:top]
-            seen.update(hit.id for hit in new)
-            extra += new
-        if not extra:
-            return reranked
-        try:
-            rankings = self._rerank(query, extra, trace, "whole")
-        except Exception as exc:
-            logger.warning("Reranking the parts' candidates failed: %s", exc)
-            return reranked
-        scored = [multipart.with_score(extra[item.index], item.score, "hybrid_rrf_bge_rerank_part") for item in rankings]
-        for hit in scored:
-            trace.extra_kinds[hit.id] = "part"
-        trace.extra += [hit.id for hit in scored]
-        return sorted(reranked + self._current_versions(scored), key=multipart.score_of, reverse=True)
-
-    def _part_round(self, parts: list[str], scope: set[str] | None, trace) -> list[list[SearchHit]]:
-        """Search and score each of ``parts`` on its own (the adaptive second round)."""
-        settings = self.settings
-        lists = [hits[: settings.part_rerank_top] for hits in self._part_search(parts, scope, trace)]
-        trace.part_pools += [[hit.id for hit in hits] for hits in lists]
-        jobs = [(lambda part=part, hits=hits: self._rerank(part, hits, trace, "part") if hits else []) for part, hits in zip(parts, lists)]
-        out = []
-        for hits, result in zip(lists, multipart.in_parallel(jobs)):
-            index = len(trace.part_scored)
-            out.append([] if isinstance(result, Exception) or not hits else self._part_best(hits, result, trace, index))
-        return out
-
-    def _expansions(
-        self, query: str, candidates: list[SearchHit], part_lists: list[list[SearchHit]], scope: set[str] | None, trace,
-    ) -> list[SearchHit]:
-        """Candidates scored with the whole question: each part's new candidates (part_rerank "whole"),
-        bridge-term BM25 hits, and the parents next to the best documents' hits."""
-        settings = self.settings
-        seen = {hit.id for hit in candidates}
-        extra: list[SearchHit] = []
-
-        def add(hits: list[SearchHit], kind: str, limit: int) -> None:
-            added = 0
-            for hit in self._visible(hits):
-                if added >= limit:
-                    break
-                if hit.id in seen or (scope is not None and hit.doc_id not in scope):
-                    continue
-                seen.add(hit.id)
-                extra.append(hit)
-                trace.extra_kinds[hit.id] = kind
-                added += 1
-
-        if not trace.parts:
-            trace.extra = [hit.id for hit in extra]
-            trace.extra_hits = extra
-            return extra
-        if getattr(settings, "part_retrieval", "off") == "always" and getattr(settings, "part_rerank", "part") == "whole":
-            for hits in part_lists:
-                add(hits, "part", settings.part_rerank_top)
-        if getattr(settings, "bridge_terms", False):
-            terms = multipart.bridge_terms(query, [hit.text for hit in candidates[:5]])
-            trace.bridge = terms
-            if terms:
-                try:
-                    with timings.stage("search"):
-                        hits = self.store.search_sparse(" ".join(terms), limit=settings.bridge_top * 3)
-                    add(hits, "bridge", settings.bridge_top)
-                except Exception as exc:
-                    logger.warning("Bridge search failed: %s", exc)
-        count = getattr(settings, "neighbor_parents", 0)
-        lookup = getattr(self.store, "chunks_of_parents", None)
-        if count and lookup is not None:
-            wanted: list[str] = []
-            docs: list[str] = []
-            for hit in candidates:
-                if hit.doc_id in docs:
-                    continue
-                docs.append(hit.doc_id)
-                wanted += neighbor_parent_ids(hit.parent_id)
-                if len(docs) >= count:
-                    break
-            try:
-                with timings.stage("search"):
-                    add(lookup(wanted), "neighbor", 4 * count)
-            except Exception as exc:
-                logger.warning("Neighbour lookup failed: %s", exc)
-        trace.extra = [hit.id for hit in extra]
-        trace.extra_hits = extra
-        return extra
 
     def _visible(self, hits: list[SearchHit]) -> list[SearchHit]:
         if self.hidden_documents is None or not hits:
@@ -644,48 +458,10 @@ class HybridRetriever:
         scope: set[str] | None = None,
         per_document: int | None = None,
     ) -> list[SearchHit]:
-        """Search the topic without document names, rerank every candidate, keep two sources.
-
-        "广东省和河南省分别实施了哪些措施": with part_retrieval on, each part is searched and
-        scored on its own at the same time, and its best passage is kept as well.
-        """
+        """Search the topic without document names, rerank every candidate, keep diverse sources."""
         trace = multipart.start_trace()
-        parts = self._question_parts(query, "hybrid_rerank", top_k)
-        trace.parts = parts
-        mode = getattr(self.settings, "part_retrieval", "off") if parts else "off"
-        trace.mode = f"comparison_{mode}"
-        if mode == "always":
-            jobs = [
-                lambda: self._compare_topic(query, topic, top_k, max_keep, query_vector, scope, per_document),
-                lambda: self._part_evidence(parts, scope, trace),
-            ]
-            kept, part_hits = multipart.in_parallel(jobs)
-            if isinstance(kept, Exception):
-                raise kept
-            if isinstance(part_hits, Exception):
-                return kept
-        else:
-            kept = self._compare_topic(query, topic, top_k, max_keep, query_vector, scope, per_document)
-            part_hits = [[] for _ in parts]
-            if mode == "adaptive" and kept:
-                # Only the parts the topic's passages leave uncovered get a round of their own.
-                missing = multipart.uncovered_parts(parts, kept)
-                trace.uncovered = missing
-                if missing:
-                    trace.triggered = True
-                    for i, hits in zip(missing, self._part_round([parts[i] for i in missing], scope, trace)):
-                        part_hits[i] = hits
-        if not kept or not any(part_hits):
-            return kept
-        policy = self.policy(max_keep, per_document)
-        quota = getattr(self.settings, "part_quota", 1)
-        trace.reserved = [hit.id for hits in part_hits for hit in hits[:quota]]
-        return multipart.add_part_hits(kept, part_hits, quota, max(len(kept), policy.max_keep) + 2)
-
-    def _part_evidence(self, parts: list[str], scope: set[str] | None, trace) -> list[list[SearchHit]]:
-        """Each part searched and its best candidates scored against it (one embedding request,
-        searches and scoring in parallel): the part's passages above part_min_score."""
-        return self._part_round(parts, scope, trace)
+        trace.mode = "comparison"
+        return self._compare_topic(query, topic, top_k, max_keep, query_vector, scope, per_document)
 
     def _compare_topic(
         self,

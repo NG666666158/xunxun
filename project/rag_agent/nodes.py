@@ -69,6 +69,7 @@ from .prompts import (
     fact_check_prompt,
 )
 from .schemas import FaithfulnessCheck, QueryPlan, SearchRewrite, StructuredVerdict
+from .semantic_router import SemanticRouter
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +119,8 @@ class AgentNodes(DocumentNodes):
         self.document_dates = document_dates
         self.clock = getattr(file_search, "clock", datetime.now)
         self.time_dates = DocumentDates(getattr(self.settings, "parsed_dir", None))
+        embeddings = getattr(retriever, "embeddings", None) if retriever is not None else None
+        self.semantic_router = SemanticRouter(embeddings) if embeddings is not None else None
 
     def analyze_query(self, state: State) -> dict[str, Any]:
         question = self._current_question(state)
@@ -149,6 +152,12 @@ class AgentNodes(DocumentNodes):
             # A first-turn question with no file or reference cue is searched as
             # asked: the planner would only copy it, at the cost of a model round trip.
             plan = QueryPlan(intent="knowledge", rewritten_query=question[:500])
+        elif not history and self.semantic_router is not None and (decision := self.semantic_router.route(question)) is not None:
+            # Stage 4: high-confidence bge-m3 embedding route skips LLM planner latency.
+            routed_intent = decision.intent
+            if routed_intent == "find_file" and (len(scope) == 1 or self.file_search is None):
+                routed_intent = "knowledge"
+            plan = QueryPlan(intent=routed_intent, rewritten_query=question[:500])
         else:
             plan = self._plan(question, history)
             if plan.intent in DOCUMENT_INTENTS:
@@ -166,6 +175,7 @@ class AgentNodes(DocumentNodes):
             "temporal": temporal,
             "intent": plan.intent,
             "rewritten_query": plan.rewritten_query,
+            "sub_queries": list(plan.sub_queries),
             "plan": plan.model_dump(),
             "answer_profile": profile,
             "retrieval_attempts": 0,
@@ -322,6 +332,9 @@ class AgentNodes(DocumentNodes):
             if self._elliptical(state.get("question", "")):
                 limits["prefer_only"] = True
         query = state["rewritten_query"]
+        sub_queries = [q for q in (state.get("sub_queries") or []) if q]
+        if sub_queries:
+            limits["sub_queries"] = sub_queries
         try:
             if scope:
                 hits = self.retriever.retrieve(query, mode="hybrid_rerank", doc_ids=set(scope), **limits)
@@ -375,13 +388,18 @@ class AgentNodes(DocumentNodes):
 
     @staticmethod
     def _elliptical(question: str) -> bool:
-        """A follow-up that names nothing of its own: a reference ("它 / 这份 / 刚才"), or a short
-        question without a proper name ("用了哪几步制备工艺？", not "深圳的人口是多少？")."""
-        from retrieval.question_parts import _has_name
-
+        """A follow-up that refers back to the previous turn without naming a new proper subject."""
         if HISTORY_REFERENCE.search(question) or AMBIGUOUS_REFERENCE.search(question):
             return True
-        return len(question) <= 20 and not _has_name(question)
+        if len(question) > 20:
+            return False
+        from retrieval.embedded_store import _segmenter
+
+        _segmenter()
+        import jieba.posseg as posseg
+
+        name_tags = frozenset({"ns", "nr", "nt", "nz", "nrt", "nrfg"})
+        return not any(pair.flag in name_tags and len(pair.word) >= 2 for pair in posseg.cut(question))
 
     def search_files(self, state: State) -> dict[str, Any]:
         """Rank files for a find_file question; the answer is the list itself."""
@@ -522,11 +540,14 @@ class AgentNodes(DocumentNodes):
                 ],
             )
             query = result.query
+            sub_queries = list(result.sub_queries or [])
         except Exception as exc:
             logger.warning("Search rewrite failed, using original question: %s", exc)
             query = state["question"]
+            sub_queries = []
         return {
             "rewritten_query": query,
+            "sub_queries": sub_queries,
             "retrieve_chunks": [],
             "documents": [],
             "context_docs": [],

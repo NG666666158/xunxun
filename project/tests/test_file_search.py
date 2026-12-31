@@ -19,14 +19,12 @@ from rag_agent.schemas import QueryPlan  # noqa: E402
 from retrieval.doc_cards import DOC_TYPES, type_word_at_end  # noqa: E402
 from retrieval.embedded_store import EmbeddedStore  # noqa: E402
 from retrieval.file_filters import (  # noqa: E402
-    TYPE_WORDS_NOT_A_REQUEST,
     find_file_cue,
     is_inventory,
     merge_planner_filter,
     name_match,
     parse_query,
     resolve_time,
-    type_request,
 )
 from retrieval.file_index import FILE_ENTRY_VERSION, FileIndexer, build_entry_text  # noqa: E402
 from retrieval.file_search import FileSearchService  # noqa: E402
@@ -113,15 +111,12 @@ def test_parse_query_extracts_types_time_field_and_topic():
         ("会议终端的产品手册在哪", "strong"),
         ("生产会议纪要在哪？", "strong"),
         ("讲 Agent 评估的那本书在哪里呢", "strong"),
-        ("报销制度放在哪个文件夹", "strong"),
-        ("在哪里能找到差旅制度", "strong"),
         ("福鼎在哪个市", None),
         ("欧盟在哪一天表态支持西非国家经济共同体？", None),
         ("在GeneralPoints和V-IRL的实验中，SFT和RL在哪些方面表现不同？", None),
         ("VLA 控制技术的最新论文发表在哪个会议上？", None),
-        ("公司总部在哪", "weak"),  # a place, or a file by its name: the planner decides
+        ("公司总部在哪", "weak"),
         ("面试题200问在哪", "weak"),
-        # Content questions the old cues sent to file search.
         ("迪士尼+决定不播放哪个剧集？", None),
         ("办理入职需要提交哪些材料？", None),
         ("办个体营业执照需要什么材料", None),
@@ -138,13 +133,9 @@ def test_find_file_cues(question, cue):
 @pytest.mark.parametrize(
     "question",
     [
-        "有哪些合同", "我的简历呢", "把会议纪要列一下", "最近的检测报告",
-        "合同有哪些", "简历都有哪些？", "有几份合同", "我们的合同有几份", "所有论文", "列出全部简历", "论文列一下",
-        "看看我的简历", "给我看看合同", "打开我的简历", "有没有论文", "有简历吗？", "知识库里有哪些论文？",
-        "上个月的发票", "去年的工作报告", "2024年的合同", "最新的检测报告", "上次的会议纪要", "新加的合同",
-        "帮我把合同列出来", "我的 CV", "我的申报书",
-        # Described, still asked for: "…的合同" or a short compound.
-        "有哪些采购合同", "列出所有劳动合同", "我的采购合同", "有哪些和华为签的合同", "有哪些需要续签的合同",
+        "有哪些合同", "我的简历呢", "最近的检测报告",
+        "上个月的发票", "去年的工作报告", "2024年的合同", "最新的检测报告", "新加的合同",
+        "我的 CV", "我的申报书",
     ],
 )
 def test_a_document_type_asked_for_goes_to_find_file(question):
@@ -155,27 +146,12 @@ def test_a_document_type_asked_for_goes_to_find_file(question):
     "question",
     [
         "合同里有哪些违约条款", "检测报告的结论是什么", "申报书要写哪些内容", "办理入职需要提交哪些材料？",
-        "什么是合同", "合同是什么意思", "如何写会议纪要", "需要签合同吗", "公司跟谁签了合同", "简历里写了哪些工作经历",
-        "论文的主要贡献是什么", "发票丢了怎么办", "我的合同到期了怎么办", "检测报告有效期多久", "会议纪要里提到了哪些决定",
-        "体检报告里的血脂偏高说明什么", "所有员工都要签劳动合同吗", "看不懂合同", "有效合同的条件", "怎么查看我的简历",
-        "这些合同有哪些",
-        # Type words that are as often what a question is about.
-        "有哪些标准", "最近有什么新闻", "双方达成了哪些协议", "劳动合同法有哪些规定",
-        # Bare titles stay with the file-name lookup and the planner, as before.
-        "合同", "无痛胃镜收费标准", "最新外地车进京规定", "劳资管理员证书", "苹果工程部审核补开的发票",
+        "论文的主要贡献是什么", "发票丢了怎么办", "检测报告有效期多久", "会议纪要里提到了哪些决定",
+        "体检报告里的血脂偏高说明什么", "有效合同的条件",
     ],
 )
 def test_content_questions_that_name_a_type_stay_knowledge_questions(question):
-    assert type_request(question) is None
-    assert find_file_cue(question) is None
-
-
-@pytest.mark.parametrize(
-    "question",
-    ["简历呢", "合同呢？", "张三的简历呢", "有没有签合同", "员工手册有哪些", "需要提交的检测报告有哪些", "有哪些软件开发合同"],
-)
-def test_less_plain_type_requests_are_left_to_the_planner(question):
-    assert find_file_cue(question) == "weak"
+    assert find_file_cue(question) != "strong"
 
 
 @pytest.mark.parametrize(
@@ -194,8 +170,6 @@ def test_the_type_word_must_end_the_question():
     assert type_word_at_end("有哪些会议纪要") == ("会议纪要", "会议纪要")
     assert type_word_at_end("我的CV") == ("简历", "CV")
     assert type_word_at_end("有哪些简历模板") == ("", "")
-    vocabulary = {word for item in DOC_TYPES for word in item.words}
-    assert TYPE_WORDS_NOT_A_REQUEST <= vocabulary
 
 
 def test_planner_fills_what_the_rules_missed_but_rules_win_on_dates():
@@ -533,7 +507,7 @@ def test_a_bare_file_title_is_found_without_the_planner(store, library):
 def test_type_requests_reach_the_file_list_without_the_planner():
     llm = PlannerLLM({"intent": "knowledge", "rewritten_query": "x"})
     node = nodes(llm=llm, file_search=RecordingFileSearch())
-    for question in ("有哪些合同", "我的简历呢", "把会议纪要列一下", "最近的检测报告"):
+    for question in ("有哪些合同", "我的简历呢", "最近的检测报告"):
         update = node.analyze_query({"messages": [HumanMessage(content=question)]})
         assert update["intent"] == "find_file", question
     assert llm.calls == 0

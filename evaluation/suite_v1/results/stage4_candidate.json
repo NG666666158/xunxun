@@ -1,0 +1,150 @@
+{
+  "stage": 4,
+  "recorded_at": "2027-01-01 01:25:54",
+  "git": {
+    "commit": "6bcac48b4991de55eb9cdd08e6932ed7f9860b98",
+    "branch": "feat/stage4-semantic-router",
+    "dirty": true
+  },
+  "complexity": {
+    "rule_modules_present": 4,
+    "total_rule_loc": 1504,
+    "total_re_compile": 115,
+    "settings_field_count": 125,
+    "retrieval_fields_count": 21,
+    "per_module": {
+      "project/rag_agent/guards.py": {
+        "exists": 1,
+        "effective_loc": 829,
+        "re_compile": 58
+      },
+      "project/rag_agent/multidoc_answer.py": {
+        "exists": 1,
+        "effective_loc": 69,
+        "re_compile": 4
+      },
+      "project/rag_agent/survey_answer.py": {
+        "exists": 0,
+        "effective_loc": 0,
+        "re_compile": 0
+      },
+      "project/retrieval/wording.py": {
+        "exists": 0,
+        "effective_loc": 0,
+        "re_compile": 0
+      },
+      "project/retrieval/survey.py": {
+        "exists": 0,
+        "effective_loc": 0,
+        "re_compile": 0
+      },
+      "project/retrieval/question_parts.py": {
+        "exists": 0,
+        "effective_loc": 0,
+        "re_compile": 0
+      },
+      "project/retrieval/file_filters.py": {
+        "exists": 1,
+        "effective_loc": 395,
+        "re_compile": 46
+      },
+      "project/retrieval/temporal.py": {
+        "exists": 1,
+        "effective_loc": 211,
+        "re_compile": 7
+      }
+    }
+  },
+  "ood_manifests": {
+    "ood_cmedqa": {
+      "questions": 200,
+      "answerable": 160,
+      "unanswerable": 40,
+      "corpus_docs": 5000,
+      "questions_sha256": "164f062b841a8e326972c14be2ba97d8b5b9a0b3118564b73fce53d94cc337e0",
+      "corpus_sha256": "05f09c21f221c0efe9bde4d89d2f1c941023b7487492d8235df61c6d2ddbfdb5"
+    },
+    "ood_ecom": {
+      "questions": 160,
+      "answerable": 128,
+      "unanswerable": 32,
+      "corpus_docs": 4000,
+      "questions_sha256": "22945ec60a5f88960f3e312d11eeac0b564a251c346f15492f924804f5cacadb",
+      "corpus_sha256": "c6c94eb37a889862aa892b99f3dec448935f009eda4d35019359e1b9cf7c1604"
+    },
+    "ood_ragbench": {
+      "questions": 180,
+      "answerable": 153,
+      "unanswerable": 27,
+      "corpus_docs": 1769,
+      "questions_sha256": "851460e508cc066f5b321b7e97450e087f0e6c82e6da282671fad454d66a8569",
+      "corpus_sha256": "b088173cd15533d37d1d0603629e21f992dfb41e85c3466df76768cf276fa907"
+    },
+    "ood_musique": {
+      "questions": 135,
+      "answerable": 90,
+      "unanswerable": 45,
+      "corpus_docs": 3500,
+      "questions_sha256": "07f1ee11ba1d877c247bcfc7776cf9133c162d58fcb709d3216d43048b82909a",
+      "corpus_sha256": "1ade00d163830898d9629f5ab5d5bc0ddbf5647813def8c3b5b8cf77b12809b8"
+    },
+    "ood_scifact": {
+      "questions": 120,
+      "answerable": 102,
+      "unanswerable": 18,
+      "corpus_docs": 5161,
+      "questions_sha256": "34918145157da132a2723f848b860c90f4bf9c52451171ef7f1818489753f25d",
+      "corpus_sha256": "de22f0aeeb89d7c924030d1acbe09446cc042900ca9cdc28e5af2c43ba547b03"
+    },
+    "ood_e2e_slice": {
+      "total_questions": 170,
+      "slice_sha256": "d77a8fbfc714d63a13e62a6e5399ea4c6b3ea3e8a0a87757e58bbcb22e0b2bea",
+      "by_dataset": {
+        "ood_cmedqa": 32,
+        "ood_ecom": 28,
+        "ood_ragbench": 45,
+        "ood_musique": 40,
+        "ood_scifact": 25
+      }
+    }
+  },
+  "known_retrieval": {
+    "crud_rag": 0.9597,
+    "multihop_rag": 0.7452,
+    "duretrieval": 0.8969,
+    "t2retrieval": 0.8113
+  },
+  "ood_retrieval": {
+    "ood_cmedqa": 0.7618,
+    "ood_ecom": 0.9375,
+    "ood_ragbench": 0.4065,
+    "ood_musique": 0.6009,
+    "ood_scifact": 0.749
+  },
+  "e2e_8b": {
+    "answer_f1": 0.3621,
+    "refusal_f1": 0.3218,
+    "citation_valid_rate": 0.9691,
+    "false_refusal_rate": 0.0935
+  },
+  "e2e_30b": {
+    "answer_f1": 0.2909,
+    "refusal_f1": 0.3478,
+    "citation_valid_rate": 1.0,
+    "false_refusal_rate": 0.1215
+  },
+  "e2e_8b_by_dataset": {
+    "ood_cmedqa": 0.3846,
+    "ood_ecom": 0.6957,
+    "ood_musique": 0.3094,
+    "ood_ragbench": 0.4087,
+    "ood_scifact": 0.125
+  },
+  "e2e_30b_by_dataset": {
+    "ood_cmedqa": 0.4286,
+    "ood_ecom": 0.5833,
+    "ood_musique": 0.3387,
+    "ood_ragbench": 0.2487,
+    "ood_scifact": 0.2353
+  }
+}

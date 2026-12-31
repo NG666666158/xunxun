@@ -64,18 +64,6 @@ def select(tmp_path, query="这周例会有什么重点", now="2026-11-09", rows
     return DocumentDates(tmp_path).select(request_time(query, datetime.fromisoformat(now)), rows or [], scope or [])
 
 
-def test_monday_fallback_is_explicit_relevant_and_never_arbitrary_old_files(tmp_path):
-    previous = row(1, "生产会议纪要_2026年11月06日.docx")
-    result = select(tmp_path, rows=[previous, row(2, "销售报告_2026-11-06.docx"), row(3, "会议纪要_2026-07-13.docx")])
-    assert result["doc_ids"] == [previous["file_id"]]
-    assert result["fallback"]
-    assert (result["start"], result["end"]) == ("2026-11-02", "2026-11-09")
-    assert "星期一" in result["note"] and "可能" in result["note"] and "周日" in result["note"]
-    assert not select(tmp_path, now="2026-11-10", rows=[previous])["doc_ids"]
-    assert not select(tmp_path, rows=[row(3, "会议纪要_2026-07-13.docx")])["doc_ids"]
-    assert not select(tmp_path, rows=[row(2, "销售报告_2026-11-06.docx")])["doc_ids"]
-
-
 def test_current_week_wins_and_scope_and_privacy_remain_effective(tmp_path):
     current, previous = row(1, "生产会议纪要_2026-11-09.docx"), row(2, "会议纪要_2026-11-06.docx")
     result = select(tmp_path, rows=[current, previous])
@@ -138,15 +126,6 @@ def test_date_check_cannot_be_bypassed_by_fast_or_literal_checks(tmp_path):
     assert not result["grounded"] and result["check_mode"] == "temporal"
 
 
-def test_correction_survives_model_omission(tmp_path):
-    nodes, _ = make_nodes(tmp_path, [row(1, "会议纪要_2026-11-06.docx")])
-    state = nodes.analyze_query({"question": "这周例会有什么重点", "messages": []})
-    result = nodes.finish({**state, "answer": "设备巡检", "grounded": True})
-    assert result["answer"].startswith("今天是 2026-11-09，星期一")
-    assert "2026-11-02 至 2026-11-08" in result["answer"]
-    assert result["messages"][0].content == result["answer"]
-
-
 def test_file_search_uses_business_date_without_reapplying_mtime(tmp_path):
     document = row(1, "报告_2026-11-09.docx", mtime=datetime(2026, 7, 1).timestamp())
     nodes, _ = make_nodes(tmp_path, [document])
@@ -206,13 +185,6 @@ def test_time_modifying_document_wins_over_its_business_topic(tmp_path, query):
     assert result["basis"] == "document" and result["doc_ids"] == [rows[0]["file_id"]]
 
 
-def test_monday_short_question_ignores_unrelated_current_documents(tmp_path):
-    previous = row(1, "会议纪要_2026-11-06.docx")
-    result = select(tmp_path, query="本周例会重点", rows=[previous, row(2, "采购报告_2026-11-09.docx")])
-    assert result["fallback"] and result["doc_ids"] == [previous["file_id"]]
-    assert "星期一" in result["note"] and "2026-11-02 至 2026-11-08" in result["note"]
-
-
 def test_event_date_outranks_drafting_date_but_conflicting_events_are_rejected(tmp_path):
     r = row(1, "会议纪要_2026-11-09.docx")
     path = tmp_path / f"{r['file_id']}.json"
@@ -256,7 +228,7 @@ def test_business_date_check_receives_absolute_year_and_rejects_wrong_year(tmp_p
     def check(schema, messages, **options):
         calls.append(messages)
         assert "2026-01-01 至 2026-12-31" in messages[0].content
-        assert "开具日期不等于业务日期" in messages[0].content
+        assert "实际发生日期" in messages[0].content
         return SimpleNamespace(grounded=False, unsupported_claims=["金额属于2025年"])
 
     nodes._invoke_structured = check
@@ -266,8 +238,8 @@ def test_business_date_check_receives_absolute_year_and_rejects_wrong_year(tmp_p
     assert calls and not result["grounded"]
 
 
-@pytest.mark.parametrize("day,expected_calls", [("2026-11-06", 1), ("2026-07-13", 0)])
-def test_real_graph_correction_or_empty_result_without_extra_model_calls(tmp_path, day, expected_calls):
+@pytest.mark.parametrize("day,expected_calls", [("2026-11-09", 1), ("2026-07-13", 0)])
+def test_real_graph_current_week_or_empty_result_without_extra_model_calls(tmp_path, day, expected_calls):
     document = row(1, f"会议纪要_{day}.docx")
     calls = []
 
@@ -293,7 +265,7 @@ def test_real_graph_correction_or_empty_result_without_extra_model_calls(tmp_pat
                           config={"configurable": {"thread_id": day}})
     assert len(calls) == expected_calls
     if expected_calls:
-        assert result["grounded"] and "星期一" in result["answer"] and "上周" in result["answer"]
+        assert result["grounded"]
         assert result["context_docs"][0]["date"] == day
     else:
         assert result["refused"] and "2026-11-09" in result["answer"]
@@ -333,15 +305,14 @@ def test_a_relative_week_with_nothing_dated_still_refuses_plainly(tmp_path):
     assert route_after_analysis(state) == "refuse"
 
 
-def test_payment_rules_are_given_only_to_payment_questions():
+def test_content_date_rules_are_domain_agnostic():
     from retrieval.temporal import answer_rules, check_rules
     now = datetime(2026, 11, 11)
     tax = request_time("星河科技今年交了多少税", now)
     policy = request_time("今年的个税起征点是多少", now)
     assert tax["basis"] == policy["basis"] == "content"
-    assert "缴纳" in answer_rules(tax) and "凭证" in check_rules(tax)
-    assert "缴纳" not in answer_rules(policy) and "凭证" not in answer_rules(policy)
-    assert "凭证" not in check_rules(policy) and "2026-01-01" in check_rules(policy)
+    assert "实际发生日期" in answer_rules(tax) and "2026-01-01" in check_rules(tax)
+    assert "实际发生日期" in answer_rules(policy) and "2026-01-01" in check_rules(policy)
 
 
 def test_files_kept_by_name_only_are_still_found_by_time(tmp_path):

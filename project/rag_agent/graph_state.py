@@ -13,6 +13,7 @@ class State(TypedDict, total=False):
     temporal: dict[str, Any]
     intent: str
     rewritten_query: str
+    sub_queries: list[str]
     plan: dict[str, Any]
     retrieval_attempts: int
     retrieve_chunks: list[dict[str, Any]]

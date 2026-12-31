@@ -19,6 +19,7 @@ class FileFilter(BaseModel):
 class QueryPlan(BaseModel):
     intent: Literal["knowledge", "find_file", "chitchat", "summarize_file", "table_query"]
     rewritten_query: str = Field(min_length=1, max_length=500)
+    sub_queries: list[str] = Field(default_factory=list, max_length=3)
     needs_clarification: bool = False
     clarification_question: str = ""
     file_filter: FileFilter = Field(default_factory=FileFilter)
@@ -27,6 +28,7 @@ class QueryPlan(BaseModel):
 
 class SearchRewrite(BaseModel):
     query: str = Field(min_length=1, max_length=500)
+    sub_queries: list[str] = Field(default_factory=list, max_length=3)
 
 
 class FaithfulnessCheck(BaseModel):

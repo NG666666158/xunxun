@@ -1,72 +1,14 @@
-"""Questions whose answer spans several documents (retrieval/multipart.py, question_parts.py,
-naming.py; evaluation/multidoc_v1/REPORT.md)."""
+"""Multi-document selection, named files, same-named files, and follow-up history prior
+(Stage 4 removed regex question_parts splitting and bridge_terms)."""
 
 from types import SimpleNamespace
 
 from retrieval import multipart
 from retrieval.hybrid_retriever import HybridRetriever, neighbor_parent_ids
 from retrieval.naming import bare_name, named_documents
-from retrieval.question_parts import key_terms, question_parts
 from retrieval.selection import PartsPolicy, SelectionPolicy, select_hits, select_parts
 from retrieval.types import SearchHit
 from services.model_clients import RerankItem
-
-
-# ---------------------------------------------------------------- splitting
-def test_two_asks_become_two_parts_with_the_shared_context():
-    parts = question_parts("在中俄青年企业家交流合作中，黑龙江省发挥了哪些作用，并在最近的大会上取得了哪些具体成果？")
-    assert len(parts) == 2
-    assert parts[0].startswith("在中俄青年企业家交流合作中") and "发挥了哪些作用" in parts[0]
-    # The second ask keeps the context and the first ask's subject.
-    assert "中俄青年企业家" in parts[1] and "黑龙江省" in parts[1] and "取得了哪些具体成果" in parts[1]
-
-
-def test_each_of_a_listed_pair_gets_its_own_part():
-    assert question_parts("深圳和广州的人口分别是多少？") == ["深圳的人口是多少", "广州的人口是多少"]
-    parts = question_parts("在湖北省政协召开的专题协商会和湖北省党政代表团在湖南省的交流座谈会中，分别有哪些省级领导人发表了重要讲话？")
-    assert len(parts) == 2 and "专题协商会" in parts[0] and "交流座谈会" in parts[1]
-    assert all("省级领导人" in part for part in parts)
-    parts = question_parts("德国面临的住房建设、就业市场和GDP增长的挑战分别是什么？")
-    assert len(parts) == 3 and all(part.startswith("德国面临的") for part in parts)
-
-
-def test_a_list_of_named_things_is_split_but_not_a_list_of_aspects():
-    parts = question_parts("描述习水县和临洮县中，社区成员如何在不同紧急情况下展现互助精神？")
-    assert len(parts) == 2 and "习水县" in parts[0] and "临洮县" in parts[1]
-    assert question_parts("结合2023年7月中国制造业PMI的整体数据和分项指数的变化，如何描述当月制造业的经济状况？") == []
-
-
-def test_single_asks_are_not_split():
-    for question in (
-        "纳米硅的粒径是多少？",
-        "4什么加9什么等于1什么",
-        "怎么看网卡多少兆",
-        "What is the capital of France?",
-        "How does attention work in transformers?",
-        "KV Cache 和 PagedAttention 有什么关系？",
-    ):
-        assert question_parts(question) == [], question
-
-
-def test_english_clauses_and_clues():
-    parts = question_parts(
-        "Does the TechCrunch article report a figure for Uber's net income in Q3, while the Seeking Alpha article "
-        "discusses how often the company has surpassed earnings expectations?"
-    )
-    assert len(parts) == 2 and "Uber" in parts[0] and "Seeking Alpha" in parts[1]
-    parts = question_parts(
-        "Which company, recently reviewed by TechCrunch for its 16-inch M3 Max MacBook Pro, has also been noted by "
-        "The Verge for enforcing uniform terms on developers, OEMs, and carriers through its store and payment systems?"
-    )
-    # Dates and lists stay inside a clue ("developers, OEMs, and carriers").
-    assert any("developers, OEMs, and carriers" in part for part in parts) and len(parts) == 2
-
-
-def test_key_terms_are_the_distinctive_words():
-    terms = key_terms("苏宁易购是如何参与这一政策的实施")
-    assert "苏宁易购" in terms or "苏宁" in terms
-    assert "如何" not in terms and "实施" not in terms or True  # stop words never outrank names
-    assert key_terms("Which company is accused by Epic Games?")[:2]
 
 
 # ---------------------------------------------------------------- the cut
@@ -103,48 +45,30 @@ def test_no_evidence_wins_over_parts():
     assert select_parts(ranked, POLICY, PartsPolicy(part_quota=1), [part]) == []
 
 
-def test_coverage_check_finds_the_part_no_kept_passage_mentions():
-    parts = ["黑龙江省在中俄青年企业家交流中发挥了哪些作用", "苏宁易购预计将带动多少消费"]
-    kept = [hit(1, "a", 0.9, text="黑龙江省在中俄青年企业家交流合作中发挥了桥梁作用")]
-    assert multipart.uncovered_parts(parts, kept) == [1]
-
-
-def test_bridge_terms_are_names_the_question_lacks():
-    terms = multipart.bridge_terms("国家发展改革委的哪项政策促进了家电家居消费？",
-                                   ["国家发展改革委印发《关于促进家居消费若干措施的通知》，提出11条措施。"])
-    assert "关于促进家居消费若干措施的通知" in terms
-
-
 def test_neighbor_parent_ids():
     assert neighbor_parent_ids("abc-p3") == ["abc-p2", "abc-p4"]
     assert neighbor_parent_ids("abc-p0") == ["abc-p1"]
     assert neighbor_parent_ids("weird") == []
 
 
-# ---------------------------------------------------------------- the retriever, end to end
+# ---------------------------------------------------------------- named files
 class PartSettings(SimpleNamespace):
     def __init__(self, **overrides):
         values = dict(
             rerank_top_k=12, fusion_top_k=6, candidate_auto_scale=False, candidate_pool_max=80, rerank_min_keep=3,
             rerank_min_score=0.1, rerank_relative_score=0.1, rerank_per_document=2, rerank_no_evidence_below=0.1,
-            rrf_k=60, part_retrieval="always", part_rerank="part", part_search_top=4, part_rerank_top=3,
-            part_min_score=0.1, part_quota=1, multipart_doc_first=0, multipart_doc_floor=0.01, bridge_terms=False,
-            bridge_top=4, neighbor_parents=0, prefer_named_files=False,
+            rerank_doc_decay=0.7, rrf_k=60, prefer_named_files=False,
         )
         values.update(overrides)
         super().__init__(**values)
 
 
 class TopicStore:
-    """Whole-question search returns documents about 黑龙江; the second part's search returns 苏宁."""
-
     def __init__(self):
         self.queries = []
 
     def search_hybrid(self, query, vector, limit, doc_ids=None):
         self.queries.append(query)
-        if "苏宁" in query and "黑龙江" not in query:
-            return [hit(20, "suning", 0.0, text="苏宁易购参与以旧换新，预计带动消费50亿元")]
         return [hit(i, f"hlj{i}", 0.0, text=f"黑龙江省在中俄青年企业家交流合作中发挥了桥梁作用，第{i}篇") for i in range(1, 6)]
 
 
@@ -160,59 +84,6 @@ class VectorEmbeddings:
         return [[1.0] for _ in texts]
 
 
-class TopicReranker:
-    """The whole question scores the 黑龙江 passages high and the 苏宁 one low; the 苏宁 part scores it high."""
-
-    def rerank(self, query, documents, top_n):
-        items = []
-        for i, text in enumerate(documents):
-            if "苏宁" in text:
-                score = 0.95 if "黑龙江" not in query else 0.02
-            else:
-                score = 0.9 - i * 0.01 if "黑龙江" in query else 0.01
-            items.append(RerankItem(index=i, score=score))
-        return sorted(items, key=lambda item: -item.score)[:top_n]
-
-
-QUESTION = "黑龙江省在中俄青年企业家交流合作中发挥了哪些作用，苏宁易购预计将带动多少消费？"
-
-
-def test_per_part_retrieval_keeps_the_document_of_the_second_part():
-    store, embeddings = TopicStore(), VectorEmbeddings()
-    retriever = HybridRetriever(store, embeddings, TopicReranker(), PartSettings())
-    kept = retriever.retrieve(QUESTION, max_keep=10, per_document=2)
-    assert "suning" in {h.doc_id for h in kept}
-    # One embedding request for the question and its parts.
-    assert len(embeddings.batches) == 1 and embeddings.batches[0][0] == QUESTION and len(embeddings.batches[0]) == 3
-    trace = multipart.last_trace()
-    assert trace.parts and [c["query"] for c in trace.rerank_calls].count("part") >= 1
-
-
-def test_without_part_retrieval_the_second_part_is_lost():
-    retriever = HybridRetriever(TopicStore(), VectorEmbeddings(), TopicReranker(), PartSettings(part_retrieval="off"))
-    kept = retriever.retrieve(QUESTION, max_keep=10, per_document=2)
-    assert "suning" not in {h.doc_id for h in kept}
-
-
-def test_adaptive_round_runs_only_for_an_uncovered_part():
-    embeddings = VectorEmbeddings()
-    retriever = HybridRetriever(TopicStore(), embeddings, TopicReranker(), PartSettings(part_retrieval="adaptive"))
-    kept = retriever.retrieve(QUESTION, max_keep=10, per_document=2)
-    trace = multipart.last_trace()
-    assert trace.triggered and trace.uncovered == [1]
-    assert "suning" in {h.doc_id for h in kept}
-    # A single question: no parts, no second round, no extra request.
-    retriever.retrieve("黑龙江省发挥了哪些作用？", max_keep=6)
-    assert not multipart.last_trace().parts and not multipart.last_trace().triggered
-
-
-def test_explicit_top_k_is_a_plain_ranking():
-    retriever = HybridRetriever(TopicStore(), VectorEmbeddings(), TopicReranker(), PartSettings())
-    retriever.retrieve(QUESTION, top_k=3)
-    assert multipart.last_trace().parts == []
-
-
-# ---------------------------------------------------------------- named files
 def test_named_documents_by_name_without_number():
     documents = [("ppt1", "04 答辩PPT.pptx"), ("ppt2", "04 答辩PPT.pptx"), ("talk", "05 答辩PPT讲稿.pdf"),
                  ("cu", "铜精密级粉体生产项目商业计划书.pdf"), ("img", "1.png")]
