@@ -48,8 +48,7 @@ def route_after_generation(state: State) -> str:
     # A model-service failure is not an evidence problem; retrying the search won't help.
     if state.get("model_error"):
         return "refuse"
-    # The code found nothing the question names in the evidence (rejection_refusal): nothing to check.
-    return "finish" if state.get("unanswered_refusal") else "fact_check"
+    return "fact_check"
 
 
 def route_after_fact_check(state: State, settings: Settings | None = None) -> str:

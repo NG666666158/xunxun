@@ -271,21 +271,23 @@ def check_gate(
     b30_dict, c30_dict = baseline.get("e2e_30b") or {}, candidate.get("e2e_30b") or {}
     b8, c8 = _e2e_composite(b8_dict), _e2e_composite(c8_dict)
     b30, c30 = _e2e_composite(b30_dict), _e2e_composite(c30_dict)
+    d8: float | None = None
+    d30: float | None = None
     if b8 is not None and c8 is not None:
         d8 = c8 - b8
         notes.append(f"OOD E2E 8B delta: {d8:+.4f} ({b8:.4f} -> {c8:.4f})")
         if d8 < ood_floor_delta:
             failures.append(f"OOD E2E 8B regression: {d8:+.4f} < {ood_floor_delta:+.4f}")
-        if b30 is not None and c30 is not None:
-            d30 = c30 - b30
-            notes.append(f"OOD E2E 30B delta: {d30:+.4f} ({b30:.4f} -> {c30:.4f})")
-            if d30 < ood_floor_delta:
-                failures.append(f"OOD E2E 30B regression: {d30:+.4f} < {ood_floor_delta:+.4f}")
-            if d8 > 0 and d30 < -crutch_drop:
-                warnings.append(
-                    f"CRUTCH_WARNING: 8B improved ({d8:+.4f}) while 30B degraded ({d30:+.4f}); "
-                    "isolate this change in weak_model_adapter instead of core pipeline"
-                )
+    if b30 is not None and c30 is not None:
+        d30 = c30 - b30
+        notes.append(f"OOD E2E 30B delta: {d30:+.4f} ({b30:.4f} -> {c30:.4f})")
+        if d30 < ood_floor_delta:
+            failures.append(f"OOD E2E 30B regression: {d30:+.4f} < {ood_floor_delta:+.4f}")
+    if d8 is not None and d30 is not None and d8 > 0 and d30 < -crutch_drop:
+        warnings.append(
+            f"CRUTCH_WARNING: 8B improved ({d8:+.4f}) while 30B degraded ({d30:+.4f}); "
+            "isolate this change in weak_model_adapter instead of core pipeline"
+        )
     for label, b_dict, c_dict in (("8B", b8_dict, c8_dict), ("30B", b30_dict, c30_dict)):
         bc_rate = b_dict.get("citation_valid_rate")
         cc_rate = c_dict.get("citation_valid_rate")

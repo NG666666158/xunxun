@@ -33,6 +33,7 @@ class SearchRewrite(BaseModel):
 
 class FaithfulnessCheck(BaseModel):
     grounded: bool
+    sufficient: bool = True
     unsupported_claims: list[str] = Field(default_factory=list)
 
 

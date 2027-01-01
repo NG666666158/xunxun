@@ -256,8 +256,7 @@ def test_real_graph_current_week_or_empty_result_without_extra_model_calls(tmp_p
             assert kwargs["doc_ids"] == {document["file_id"]}
             return [SearchHit("c1", .9, "设备巡检是重点。", document["file_id"], "p1", document["name"], "", "section:1", "hybrid", .9)]
 
-    settings = Settings(_env_file=None, data_dir=tmp_path, answer_mode="fast", term_note=False,
-                        anchor_note=False, conflict_finder=False, rejection_note="off", conclusion_line="off")
+    settings = Settings(_env_file=None, data_dir=tmp_path, answer_mode="fast", conclusion_line="off")
     access = SimpleNamespace(rows=lambda: [document])
     graph = create_agent_graph(Model(), Retriever(), settings, documents=access,
                                file_search=SimpleNamespace(clock=lambda: datetime(2026, 11, 9, 12), best_name_match=lambda _: 0))

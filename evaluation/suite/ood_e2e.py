@@ -285,9 +285,8 @@ def run_e2e(
     from langchain_core.messages import HumanMessage
     from db.parent_store_manager import ParentStoreManager
     from rag_agent.graph import create_agent_graph
-    from rag_agent.guards import _dictionary_tags
     from rag_agent.nodes import AgentNodes
-    from retrieval.embedded_store import EmbeddedStore
+    from retrieval.embedded_store import EmbeddedStore, _segmenter
     from retrieval.hybrid_retriever import HybridRetriever
     from services.model_clients import build_chat_model
 
@@ -313,7 +312,7 @@ def run_e2e(
         cfg = common.settings(llm_model=model)
         cfg.siliconflow_api_key = resolve_api_key(cfg)
         fixed_nodes = AgentNodes(build_chat_model(cfg), None, cfg)
-        _dictionary_tags()  # pre-warm jieba dict before concurrent workers start
+        _segmenter()  # pre-warm jieba before concurrent workers start
 
     records: list[dict[str, Any]] = [done[q["id"]] for q in rows if q["id"] in done]
     pending = [q for q in rows if q["id"] not in done]

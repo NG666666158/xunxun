@@ -49,19 +49,10 @@ from .answering import (
 from .document_nodes import DOCUMENT_INTENTS, DocumentNodes
 from .graph_state import State
 from . import multidoc_answer as multidoc
-from .guards import (
-    anchor_line,
-    conflicting_values,
-    hint as term_hint,
-    missing_anchors,
-    near_term_notes,
-    note_present,
-    rule_check,
-    unanswered,
-)
+from .guards import rule_check
+from .nli_verifier import NLIVerifier, bilingual_refusal, format_sufficiency_input, is_cjk_dominant
 from .prompts import (
     CITATION_REMINDER,
-    EXTRACT_FIRST_GUIDANCE,
     QUERY_PLAN_PROMPT,
     SAME_NAME_RULE,
     SEARCH_REWRITE_PROMPT,
@@ -70,6 +61,7 @@ from .prompts import (
 )
 from .schemas import FaithfulnessCheck, QueryPlan, SearchRewrite, StructuredVerdict
 from .semantic_router import SemanticRouter
+from .weak_model_adapter import decorate_answer_prompt, should_rule_precheck
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +113,8 @@ class AgentNodes(DocumentNodes):
         self.time_dates = DocumentDates(getattr(self.settings, "parsed_dir", None))
         embeddings = getattr(retriever, "embeddings", None) if retriever is not None else None
         self.semantic_router = SemanticRouter(embeddings) if embeddings is not None else None
+        nli_path = str(getattr(self.settings, "nli_model_path", "") or "")
+        self.nli_verifier = NLIVerifier(nli_path) if nli_path else None
 
     def analyze_query(self, state: State) -> dict[str, Any]:
         question = self._current_question(state)
@@ -193,11 +187,6 @@ class AgentNodes(DocumentNodes):
             "error_kind": "",
             "check_skipped": False,
             "check_mode": "",
-            "term_notes": [],
-            "anchor_notes": [],
-            "conflict_notes": [],
-            "rejection_notes": [],
-            "unanswered_refusal": False,
             "answer_steps": {},
             "files": [],
             "file_search": {},
@@ -654,10 +643,13 @@ class AgentNodes(DocumentNodes):
         return labelled
 
     def refuse(self, state: State) -> dict[str, Any]:
+        question = state.get("question", "")
         if state.get("model_error"):
             message = f"这次没能生成回答。{state['model_error']}"
         elif state.get("last_error"):
             message = "检索服务暂时不可用，这次没能查资料。请稍后再试。"
+        elif question and not is_cjk_dominant(question) and not (state.get("temporal") or state.get("table_fallback")):
+            message = bilingual_refusal(question)
         elif self._relevant_evidence(state):
             # Passages were found, but no answer written from them passed the fact check.
             message = "资料里的内容不足以可靠地回答这个问题，所以没有作答。可以换个更具体的问法再试。"
@@ -706,8 +698,6 @@ class AgentNodes(DocumentNodes):
         profile = profile_for(state.get("answer_profile"))
         settings = self.settings
         guidance = profile.guidance
-        if profile.name == "fact" and getattr(settings, "extract_first", False):
-            guidance = EXTRACT_FIRST_GUIDANCE
         question = state["question"]
         whole_file = state.get("intent") == "summarize_file"
         verdicts = str(getattr(settings, "conclusion_line", "off") or "off")
@@ -717,28 +707,21 @@ class AgentNodes(DocumentNodes):
         wants_verdict = not whole_file and verdicts != "off" and multidoc.needs_verdict(question)
         if wants_verdict and verdicts == "prompt":
             guidance += "\n" + multidoc.CONCLUSION_GUIDANCE
-        # The citation rule is restated last: with the length guidance alone, small models
-        # often dropped the citations of shorter answers.
-        prompt = (
-            f"问题：\n{question}\n\n证据：\n{evidence}\n\n篇幅要求：{guidance}\n"
-            f"引用要求：{CITATION_REMINDER}"
+        prompt = decorate_answer_prompt(
+            f"问题：\n{question}\n\n证据：\n{evidence}\n\n篇幅要求：{guidance}",
+            model_name=str(getattr(settings, "llm_model", "") or ""),
+            mode=str(getattr(settings, "weak_model_mode", "auto") or "auto"),
+            citation_reminder=CITATION_REMINDER,
         )
         temporal = state.get("temporal") or {}
         if temporal:
             # Payment rules only for payment questions ("今年交了多少税"), not "今年的起征点".
             prompt += answer_rules(temporal)
-        notes = []
-        if getattr(settings, "term_note", False) and state.get("intent") != "summarize_file":
-            notes = near_term_notes(state["question"], [block["text"] for block in self._evidence_blocks(state)])
-            if notes:
-                prompt += "\n" + term_hint(notes)
         if any(document.get("same_name") for document in state.get("context_docs") or []):
             prompt += f"\n{SAME_NAME_RULE}"
         if history:
             prompt = f"最近对话：\n{history}\n\n{prompt}"
-        system = answer_prompt(plain_refusal=bool(getattr(settings, "plain_refusal", False)),
-                               conflict_note=bool(getattr(settings, "conflict_note", False)),
-                               subject_rule=bool(getattr(settings, "subject_rule", False)))
+        system = answer_prompt()
         try:
             response = self._call_llm(
                 [SystemMessage(content=system), HumanMessage(content=prompt)], max_tokens=profile.max_tokens,
@@ -754,56 +737,9 @@ class AgentNodes(DocumentNodes):
         answer, expanded = expand_short_citations(answer, evidence_blocks)
         if expanded:
             steps["short_citations"] = expanded
-        # The checks below read the model's own answer, not the conclusion line added to it.
-        body = answer
         if wants_verdict and verdicts == "check" and multidoc.needs_verdict(question, answer):
             answer, steps["conclusion"] = self._with_conclusion(question, answer)
-        lines: list[str] = []
-        anchors: list[str] = []
-        conflicts: list[str] = []
-        gaps = None
-        scope = str(getattr(settings, "rejection_note", "off") or "off")
-        if scope != "off" and state.get("intent") != "summarize_file":
-            # What the question pins down (a year, place, numbered subject, name) or the answer's
-            # own value, missing from the evidence: the documents have the topic, not the answer.
-            gaps = unanswered(state["question"], body, self._evidence_blocks(state), scope=scope)
-            if gaps is not None and gaps.every and getattr(settings, "rejection_refusal", False):
-                # Nothing the question names is in the evidence: say so instead of answering.
-                message = gaps.refusal()
-                return {"answer": message, "evidence": evidence, "citations": [], "rejection_notes": [message],
-                        "grounded": False, "refused": True, "unanswered_refusal": True}
-        if getattr(settings, "conflict_finder", False) and state.get("intent") != "summarize_file":
-            # The answer's value for the question's fact against a different value another passage
-            # about the same subject gives ("10.48‰" / "5.48‰"): found by the code, not the model.
-            blocks = self._evidence_blocks(state)
-            found = conflicting_values(state["question"], body, blocks)
-            if found:
-                # One plain line added by the code: no model call, and the fact check does not see
-                # it (it cites nothing). Having the model write the answer again with both values
-                # was measured and did worse (evaluation/generation_v1/REPORT.md).
-                conflicts = [conflict.line(blocks) for conflict in found]
-                answer = "\n".join(conflicts) + "\n\n" + answer
-        if getattr(settings, "anchor_note", False) and state.get("intent") != "summarize_file":
-            # A place, year, name or title the answer talks about that none of its cited passages
-            # mention: the answer may be about a similar but different subject. Said, not hidden.
-            missing = missing_anchors(state["question"], body, self._evidence_blocks(state))
-            if missing:
-                anchors = [anchor_line(missing)]
-                answer = anchors[0] + "\n\n" + answer
-        if notes:
-            answer, lines = self._with_term_notes(answer, notes, self._evidence_blocks(state))
-        rejection: list[str] = []
-        if gaps is not None:
-            # The first sentence says what the documents lack; the answer stays below it, so the
-            # user sees what the documents do say. It replaces the anchor line, which says less.
-            rejection = [gaps.line()]
-            if anchors:
-                answer = answer.replace(anchors[0] + "\n\n", "", 1)
-                anchors = []
-            answer = rejection[0] + "\n\n" + answer
-        return {"answer": answer, "evidence": evidence, "citations": citations, "term_notes": lines,
-                "anchor_notes": anchors, "conflict_notes": conflicts, "rejection_notes": rejection,
-                "answer_steps": steps}
+        return {"answer": answer, "evidence": evidence, "citations": citations, "refused": False, "answer_steps": steps}
 
     # Structured verdict call: compact JSON output, never streamed.
     verdict_max_tokens = 80
@@ -832,16 +768,6 @@ class AgentNodes(DocumentNodes):
             return answer, "missing"
         return multidoc.apply_verdict(answer, verdict)
 
-    @staticmethod
-    def _with_term_notes(answer: str, notes, blocks: list[dict[str, str]]) -> tuple[str, list[str]]:
-        """Open the answer with the line of each near term found in a passage it cites (in any
-        passage when it cites none), unless the answer already says so itself."""
-        cited = {i for _, refs in cited_claims(answer) for i in evidence_for(refs, blocks)[0]}
-        lines = [note.line() for note in notes if (not cited or note.passage in cited) and not note_present(answer, note)]
-        if not lines:
-            return answer, []
-        return "\n".join(lines) + "\n\n" + answer, lines
-
     def fact_check(self, state: State) -> dict[str, Any]:
         temporal = state.get("temporal") or {}
         content_time = temporal.get("basis") == "content"
@@ -867,13 +793,26 @@ class AgentNodes(DocumentNodes):
             return {"grounded": grounded, "unsupported_claims": missing, "check_skipped": False,
                     "check_mode": "citations"}
         patience = float(getattr(self.settings, "fact_check_patience_seconds", 0.0) or 0.0)
-        subject = bool(getattr(self.settings, "subject_rule", False))
         question = state.get("question", "")
-        if getattr(self.settings, "rule_precheck", False):
+        if should_rule_precheck(self.settings):
             # A number or model name that is in no passage needs no model to be found out.
             problems = rule_check(answer, [block["text"] for block in blocks], question)
             if problems:
                 return {"grounded": False, "unsupported_claims": problems, "check_skipped": False, "check_mode": "rules"}
+        if self.nli_verifier is not None and self.nli_verifier.available and resolved:
+            nli_claims = [
+                (claim, [blocks[i]["text"] for i in indexes])
+                for claim, indexes, ok in resolved
+                if ok and indexes
+            ]
+            contradicted = self.nli_verifier.verify_claims(nli_claims)
+            if contradicted:
+                return {
+                    "grounded": False,
+                    "unsupported_claims": contradicted,
+                    "check_skipped": False,
+                    "check_mode": "nli",
+                }
         if claims:
             # A statement that repeats the passage it cites, numbers and negations as they are,
             # needs no model to confirm it; only the others are sent, each with its passages.
@@ -884,7 +823,10 @@ class AgentNodes(DocumentNodes):
             pending = [item for n, item in enumerate(resolved) if n not in literal]
             timings.note(claims=len(resolved), literal_claims=len(literal))
             if not pending:
-                return {"grounded": True, "unsupported_claims": [], "check_skipped": False, "check_mode": "literal"}
+                if not question:
+                    return {"grounded": True, "unsupported_claims": [], "check_skipped": False, "check_mode": "literal"}
+                # Literal copies still require question-level sufficiency verification.
+                pending = resolved
             used = sorted({i for _, indexes, _ in pending for i in indexes})
             number = {index: n for n, index in enumerate(used, start=1)}
             evidence = "\n\n".join(
@@ -895,17 +837,19 @@ class AgentNodes(DocumentNodes):
                 for n, (claim, indexes, _) in enumerate(pending, start=1)
             ]
             system, content, mode = (
-                fact_check_prompt(True, subject),
-                f"证据：\n{evidence or '(无)'}\n\n待核对的陈述：\n" + "\n".join(lines),
+                fact_check_prompt(True),
+                format_sufficiency_input(question, evidence, "待核对的陈述", "\n".join(lines)),
                 "cited",
             )
         else:
             # No citations at all (a "没有找到依据" reply, or the model forgot them): check it whole.
             system, content, mode = (
-                fact_check_prompt(False, subject), f"证据：\n{state.get('evidence', '')}\n\n回答：\n{answer}", "full",
+                fact_check_prompt(False),
+                format_sufficiency_input(question, str(state.get("evidence", "")), "回答", answer),
+                "full",
             )
         try:
-            time_check = check_rules(temporal, state.get("question", "")) if content_time else ""
+            time_check = check_rules(temporal, question) if content_time else ""
             system += time_check
             result = self._invoke_structured(
                 FaithfulnessCheck, [SystemMessage(content=system), HumanMessage(content=content)], patience=patience
@@ -919,11 +863,22 @@ class AgentNodes(DocumentNodes):
                 )
                 flagged = "\n".join(f"{n}. {claim}" for n, claim in enumerate(result.unsupported_claims, start=1))
                 result = self._invoke_structured(FaithfulnessCheck, [
-                    SystemMessage(content=fact_check_prompt(True, subject) + time_check),
-                    HumanMessage(content=f"证据：\n{everything}\n\n待核对的陈述（依据：以上全部证据）：\n{flagged}"),
+                    SystemMessage(content=fact_check_prompt(True) + time_check),
+                    HumanMessage(content=format_sufficiency_input(
+                        question, everything, "待核对的陈述（依据：以上全部证据）", flagged
+                    )),
                 ], patience=patience)
                 mode = "cited+all"
             unsupported = [*result.unsupported_claims, *(f"引用的出处不在检索证据中：{c[:80]}" for c in unresolved)]
+            sufficient = getattr(result, "sufficient", True)
+            if not sufficient:
+                return {
+                    "grounded": False,
+                    "refused": True,
+                    "unsupported_claims": unsupported or ["证据不足以回答该问题"],
+                    "check_skipped": False,
+                    "check_mode": f"{mode}+insufficient",
+                }
             grounded = result.grounded and not unresolved
             return {
                 "grounded": grounded,

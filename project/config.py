@@ -226,44 +226,16 @@ class Settings(BaseSettings):
     # The rule check before the model check: a cited statement whose number or model name is
     # in no passage fails the check without a model call.
     rule_precheck: bool = False
-    # A key term of the question the evidence only has as a near term ("质保期" asked,
-    # "保质期" written): the answer opens with one line saying which word the documents use.
-    # Retrieval and passage selection are unchanged (near terms are found on purpose).
-    term_note: bool = True
     # Fact questions: most reranked passages kept, and the fraction of the best rerank score a
     # passage needs (0: rerank_relative_score, as for every question type).
     fact_max_passages: int = 8
     fact_relative_score: float = 0.0
-    # Fact questions quote the evidence sentence first, then answer.
-    extract_first: bool = False
-    # The answer points out passages that contradict each other instead of picking one (a rule in
-    # the answer prompt; the model's judgment).
-    conflict_note: bool = False
-    # The same found by the code (guards.conflicting_values): the value the answer gives for the
-    # question's fact (a number with its unit, a date, a name) against a different one that
-    # another passage about the same subject gives. The answer opens with one line naming both
-    # and where each is written; no model call.
-    conflict_finder: bool = True
-    # The answer model's own "nothing in the evidence" reply uses the app's wording
-    # ("资料里没有找到…").
-    plain_refusal: bool = False
-    # The answer and the fact check require the evidence to be about the subject asked (the same
-    # place, year, project, product), not a similar one.
-    subject_rule: bool = False
-    # A place, year, name or 《title》 of the question that the answer talks about but none of its
-    # cited passages mention: the answer opens with one caution line naming it.
-    anchor_note: bool = True
-    # The library has the question's topic but not its answer (guards.unanswered,
-    # evaluation/rejection_v1/REPORT.md): the answer opens with one line saying what the documents
-    # lack ("资料里没有找到2022年的内容，下面的回答讲的可能是2023年的情况…"), and stays below it.
-    # "all": a year, month, numbered subject ("第七届"), place, person, company or 《title》 of the
-    # question that no passage names; "cited": the same in the passages the answer cites; "value":
-    # "all", and the answer's own value in no passage, or only where the passages talk about another
-    # year / place / edition, or not as the role or measure asked (导演, 冠军, 增长…); "off".
-    rejection_note: Literal["off", "all", "cited", "value"] = "value"
-    # With rejection_note: when nothing the question names is in the evidence, the reply is that
-    # line alone ("资料里没有找到…，所以没有作答") instead of an answer below it.
-    rejection_refusal: bool = False
+    # Optional local ONNX multilingual NLI model directory (model.onnx + tokenizer.json) for
+    # zero-LLM-call claim verification; empty falls back to the structured sufficiency check.
+    nli_model_path: str = ""
+    # Weak-model adapter mode (rag_agent/weak_model_adapter.py): "auto" enables small-model
+    # prompt scaffolding only for <= 9B models, "on" forces it, "off" disables it.
+    weak_model_mode: Literal["auto", "on", "off"] = "auto"
 
     # ---- Answers drawing on several documents (rag_agent/multidoc_answer.py; Stage 1 simplified).
     # A question about time ("before / after", "10月12日的报道") sees each passage's file date.
